@@ -1,34 +1,33 @@
-"""Real-time lane-centre detector (dashed centre-line tracker).
+"""Real-time lane-centre detector: tracks the white dashed centre line.
 
-Pipeline (cheap OpenCV/numpy steps, ~1-3 ms per 640x360 frame):
+Pipeline (cheap OpenCV/numpy steps, ~2-4 ms per 640x360 frame):
 
-1. Resize to the processing resolution.  Only the lower part of the image
-   (``roi_top_frac``) is used: the horizon, walls and distant lanes are never
-   looked at.
-2. Warp that ROI into a metric bird's-eye view (BEV) with the ground-plane
-   camera model, so dash sizes and gaps are in centimetres.
-3. Road mask: dark + unsaturated pixels (adaptive Otsu threshold on V).  It is
-   closed horizontally (fills the dashes) and slightly dilated -> "road zone".
-4. White mask: bright, unsaturated pixels *inside the road zone* only, so
-   white walls / floor / light verges outside the asphalt are ignored.
-5. Dash filter (connected components): blobs are first merged horizontally so
-   checkered start/finish squares fuse into one wide blob, then rejected if
-   too wide (checkered line / crosswalk), too long (continuous edge / curb
-   line), too small (noise) or too large.
-6. Dash-chain tracker: start at the dash closest to the car near last frame's
-   anchor, then step forward dash by dash inside a narrow lateral window
-   predicted from the chain so far.  Parallel lanes and side borders can
-   therefore never hijack the far end of the line.
-7. Ridge-regularised fit lateral = a*f^2 + b*f + c (f = forward metres): the
-   quadratic term is damped (more so with few dashes) and clamped, so 2-3
-   dashes give an almost straight line instead of a C/U-shaped hook.
-8. Temporal smoothing: the fit is blended with the previous one (EMA) and the
-   look-ahead offset may move at most ``max_jump_m`` per frame.
+1. ROI: only the lower part of the image (``roi_top_frac``) is analysed, so
+   the horizon, walls, desks and distant lanes are never looked at.  Work is
+   done on the image itself (no resampling), so near dashes stay sharp.
+2. Road mask: dark + unsaturated pixels (adaptive Otsu threshold on V).
+3. White mask: bright *and strictly unsaturated* pixels (yellow pit marks and
+   red curbs are rejected by the saturation limit).
+4. Dash candidates over the whole ROI width, filtered by oriented geometry:
+   every blob is projected onto the ground with the camera model and measured
+   with ``cv2.minAreaRect`` (length, thickness, aspect) plus its image fill
+   ratio, so diagonal dashes in sharp turns pass while checkered bars,
+   zig-zags and long solid lines do not.  A dash must also be surrounded by
+   asphalt (ring test), which rejects edge lines and curbs.
+5. Global chain linking: a chain is grown from *every* dash near the car,
+   linking dash to dash along a smoothly turning path (bounded lateral error
+   and direction change).  The best chain has the most dashes / longest
+   reach; closeness to the previous frame's anchor is only a tie-breaker.
+6. Ridge-regularised fit lateral = a*f^2 + b*f + c (f = forward metres) with
+   damped curvature (strong for 2-3 dashes), then light temporal smoothing
+   (EMA + generous jump clamp) so the line stays on the dashes in turns.
+7. Losses: for up to ``hold_frames`` frames the last dash curve is held with
+   decaying confidence.  Only after that the asphalt-border midpoint is used,
+   and only if its curve lies inside the dark asphalt.  Every drawn line is
+   clipped to the asphalt mask, so it can never climb onto walls or desks.
 
-If no dash chain is found, the previous road-edge method (centre between the
-two asphalt borders) is used as a fallback.  Blank, dropped or unreadable
-frames never raise: the last good estimate is returned with ``valid=False``
-and a decaying confidence.
+Blank, dropped or unreadable frames never raise: the last good estimate is
+returned with ``valid=False`` and a decaying confidence.
 """
 
 from __future__ import annotations
@@ -46,7 +45,7 @@ from src.config import CameraConfig, VisionConfig
 
 @dataclass
 class LaneEstimate:
-    valid: bool = False                 # True when *this* frame produced a detection
+    valid: bool = False                 # True when this frame has a usable estimate
     confidence: float = 0.0             # 0..1
     cte: float = 0.0                    # -1 (lane centre far left) .. +1 (far right)
     heading: float = 0.0                # rad, lane direction near the car (+ = pointing right)
@@ -58,25 +57,34 @@ class LaneEstimate:
     n_points: int = 0
     near_lateral_m: float = 0.0         # lane centre at the nearest detected point
     fit_residual_m: float = 0.0         # RMS distance of centre points to the fitted curve
-    source: str = "none"                # "dashes" | "edges" | "none"
+    source: str = "none"                # "dashes" | "hold" | "edges" | "none"
     n_dashes: int = 0
 
 
 @dataclass
 class _Dash:
-    f: np.ndarray        # forward distance of each row of the dash (m), far -> near
-    lat: np.ndarray      # lateral centre of the dash in that row (m, + right)
+    f: np.ndarray            # ground points (subsampled): forward (m)
+    lat: np.ndarray          # ... and lateral (m, + right)
+    center: np.ndarray       # (f, lat)
+    direction: np.ndarray    # unit vector (df, dlat), df >= 0
+    near_pt: np.ndarray      # end closer to the car
+    far_pt: np.ndarray
 
     @property
     def near(self) -> float:
-        return float(self.f.min())
+        return float(self.near_pt[0])
 
     @property
     def far(self) -> float:
-        return float(self.f.max())
+        return float(self.far_pt[0])
 
     def lat_at_near(self) -> float:
-        return float(self.lat[np.argmin(self.f)])
+        return float(self.near_pt[1])
+
+
+def _unit(v: np.ndarray) -> np.ndarray:
+    n = float(np.hypot(v[0], v[1]))
+    return v / n if n > 1e-9 else np.array([1.0, 0.0])
 
 
 class LaneDetector:
@@ -85,46 +93,46 @@ class LaneDetector:
         self.cfg = vision_cfg or VisionConfig()
         self.cam = CameraModel(camera_cfg or CameraConfig())
         c = self.cfg
+        w, h = self.cam.w, self.cam.h
+
+        # image ROI + per-pixel ground coordinates
+        self.y0 = int(round(c.roi_top_frac * h))
+        fwd, left, valid = self.cam.pixel_ground_maps(c.max_forward_m)
+        self.g_f = fwd[self.y0:].astype(np.float64)
+        self.g_lat = -left[self.y0:].astype(np.float64)
+        self.g_valid = valid[self.y0:]
+        self.open_kernel = np.ones((3, 3), np.uint8)
+        self.zone_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+
+        # BEV, used only by the asphalt-border fallback
         self.res = c.bev_resolution_m
         self.bev_w = int(round(2 * c.bev_lateral_max_m / self.res))
         self.bev_h = int(round((c.bev_forward_max_m - c.bev_forward_min_m) / self.res))
         self.lane_px = c.lane_width_m / self.res
-
-        fwd = np.array([c.bev_forward_max_m, c.bev_forward_max_m, c.bev_forward_min_m, c.bev_forward_min_m])
-        left = np.array([c.bev_lateral_max_m, -c.bev_lateral_max_m, -c.bev_lateral_max_m, c.bev_lateral_max_m])
-        u, v = self.cam.project_ground(fwd, left)
+        bf = np.array([c.bev_forward_max_m, c.bev_forward_max_m, c.bev_forward_min_m, c.bev_forward_min_m])
+        bl = np.array([c.bev_lateral_max_m, -c.bev_lateral_max_m, -c.bev_lateral_max_m, c.bev_lateral_max_m])
+        u, v = self.cam.project_ground(bf, bl)
         src = np.float32(np.stack([u, v], axis=1))
         dst = np.float32([[0, 0], [self.bev_w, 0], [self.bev_w, self.bev_h], [0, self.bev_h]])
         self.H = cv2.getPerspectiveTransform(src, dst)
-
-        # valid = inside the camera image AND inside the image ROI (lower part of the frame)
-        roi = np.zeros((self.cam.h, self.cam.w), np.uint8)
-        roi[int(round(c.roi_top_frac * self.cam.h)):] = 255
-        valid = cv2.warpPerspective(roi, self.H, (self.bev_w, self.bev_h), flags=cv2.INTER_NEAREST)
-        self.valid_mask = cv2.erode(valid, np.ones((5, 5), np.uint8)) > 0
-
+        roi = np.zeros((h, w), np.uint8)
+        roi[self.y0:] = 255
+        bvalid = cv2.warpPerspective(roi, self.H, (self.bev_w, self.bev_h), flags=cv2.INTER_NEAREST)
+        self.valid_mask = cv2.erode(bvalid, np.ones((5, 5), np.uint8)) > 0
         k = max(3, int(round(c.close_kernel_m / self.res)) | 1)
         self.close_kernel = np.ones((3, k), np.uint8)
-        self.open_kernel = np.ones((3, 3), np.uint8)
-        kz = int(round(c.road_zone_dilate_m / self.res)) * 2 + 1
-        self.zone_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kz, kz)) if kz > 1 else None
-        km = max(1, int(round(c.dash_merge_m / self.res))) | 1
-        self.merge_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (km, km))
-
         self.row_forward = c.bev_forward_max_m - (np.arange(self.bev_h) + 0.5) * self.res
-        self.last = LaneEstimate(image_size=(self.cam.w, self.cam.h))
-        self._prev_coef: Optional[np.ndarray] = None
-        # debug views (BEV): road mask, white mask, accepted dashes, chosen chain
+
+        self.last = LaneEstimate(image_size=(w, h))
+        self._last_dash_est: Optional[LaneEstimate] = None
+        self._dash_miss = c.hold_frames          # "no dashes seen yet"
+        # debug views: image-ROI masks, accepted dashes, chosen chain
         self.last_mask: Optional[np.ndarray] = None
         self.last_white: Optional[np.ndarray] = None
         self.last_dashes: List[_Dash] = []
         self.last_chain: List[_Dash] = []
 
     # ------------------------------------------------------------------ helpers
-    def _col_to_right(self, col):
-        """BEV column(s) -> lateral offset in metres (+ = right of the car)."""
-        return (np.asarray(col, dtype=np.float64) + 0.5) * self.res - self.cfg.bev_lateral_max_m
-
     def _fallback(self) -> LaneEstimate:
         est = replace(self.last, valid=False,
                       confidence=self.last.confidence * 0.8,
@@ -132,118 +140,203 @@ class LaneDetector:
         self.last = est
         return est
 
-    def _segment(self, bev_bgr: np.ndarray):
-        """Return (road mask, white-dash pixel mask) or None for blank frames."""
-        c = self.cfg
-        bev_bgr = cv2.GaussianBlur(bev_bgr, (3, 3), 0)           # suppress sensor noise
-        v = bev_bgr.max(axis=2)
-        chroma = v.astype(np.int16) - bev_bgr.min(axis=2)
+    @staticmethod
+    def _v_s(bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        b, g, r = cv2.split(bgr)
+        v = cv2.max(cv2.max(b, g), r)                    # (cv2 is ~10x faster than ndarray.max)
+        chroma = cv2.subtract(v, cv2.min(cv2.min(b, g), r))
         # saturation with a dark floor: noise on dark asphalt must not look "colourful"
-        s = chroma.astype(np.float32) * 255.0 / np.maximum(v, 80).astype(np.float32)
-        vv = v[self.valid_mask]
-        if vv.size < 100 or float(vv.std()) < 2.0:              # blank / uniform frame
-            return None
+        s = chroma.astype(np.float32) * (255.0 / np.maximum(v, 80).astype(np.float32))
+        return v, s
+
+    def _otsu(self, vv: np.ndarray) -> float:
         t, _ = cv2.threshold(vv.reshape(1, -1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         dark, bright = vv[vv <= t], vv[vv > t]
-        if dark.size and bright.size and float(bright.mean() - dark.mean()) >= c.min_otsu_contrast:
-            thresh = t + c.otsu_offset
-        else:
-            thresh = 256.0                                       # not bimodal: saturation only
-        road = ((v < thresh) & (s < c.max_saturation) & self.valid_mask).astype(np.uint8)
-        road = cv2.morphologyEx(road, cv2.MORPH_OPEN, self.open_kernel)
-        road = cv2.morphologyEx(road, cv2.MORPH_CLOSE, self.close_kernel)
-        zone = (cv2.dilate(road, self.zone_kernel) if self.zone_kernel is not None else road) > 0
-        road = (road > 0) & self.valid_mask
+        if dark.size and bright.size and float(bright.mean() - dark.mean()) >= self.cfg.min_otsu_contrast:
+            return t + self.cfg.otsu_offset
+        return 256.0                                            # not bimodal: saturation only
 
-        asphalt = v[road & (v < thresh)]
+    def _segment(self, roi_bgr: np.ndarray):
+        """Image-ROI road mask and strictly-white mask (None for blank frames)."""
+        c = self.cfg
+        v, s = self._v_s(cv2.GaussianBlur(roi_bgr, (3, 3), 0))
+        vv = v[self.g_valid]
+        if vv.size < 100 or float(vv.std()) < 2.0:              # blank / uniform frame
+            return None
+        thresh = self._otsu(vv)
+        road = ((v < thresh) & (s < c.max_saturation) & self.g_valid).astype(np.uint8)
+        road = cv2.morphologyEx(road, cv2.MORPH_OPEN, self.open_kernel) > 0
+        asphalt = v[road]
         if asphalt.size < 50:
             return road, np.zeros_like(road)
         med = float(np.median(asphalt[::3]))
         white_thr = med + max(c.white_min_delta, c.white_rel_delta * (255.0 - med))
-        white = (v >= white_thr) & (s <= c.white_max_saturation) & zone & self.valid_mask
+        white = (v >= white_thr) & (s <= c.white_max_saturation) & self.g_valid
         return road, white
 
-    def _find_dashes(self, white: np.ndarray) -> List[_Dash]:
+    def _find_dashes(self, white: np.ndarray, road: np.ndarray) -> List[_Dash]:
         c = self.cfg
-        if not white.any():
-            return []
-        merged = cv2.dilate(white.astype(np.uint8), self.merge_kernel)
-        n, labels, stats, _ = cv2.connectedComponentsWithStats(merged, connectivity=8)
-        if n <= 1:
-            return []
-        ys, xs = np.nonzero(white)
-        labs = labels[ys, xs]
-        counts = np.bincount(labs, minlength=n)
-        r2 = self.res * self.res
-        km = self.merge_kernel.shape[1]
-        good = np.zeros(n, bool)
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(white.astype(np.uint8), connectivity=8)
+        dashes: List[_Dash] = []
+        H, W = white.shape
         for i in range(1, n):
-            w_m = max(1, stats[i, cv2.CC_STAT_WIDTH] - km + 1) * self.res
-            h_m = max(1, stats[i, cv2.CC_STAT_HEIGHT] - km + 1) * self.res
-            area = counts[i] * r2
-            good[i] = (c.dash_min_area_m2 <= area <= c.dash_max_area_m2
-                       and w_m <= c.dash_max_width_m and h_m <= c.dash_max_length_m)
-        if not good.any():
-            return []
-        keep = good[labs]
-        ys, xs, labs = ys[keep], xs[keep], labs[keep]
-        order = np.argsort(labs, kind="stable")
-        ys, xs, labs = ys[order], xs[order], labs[order]
-        splits = np.flatnonzero(np.diff(labs)) + 1
-        dashes = []
-        for yy, xx in zip(np.split(ys, splits), np.split(xs, splits)):
-            rows, inv = np.unique(yy, return_inverse=True)
-            mean_x = np.bincount(inv, weights=xx) / np.bincount(inv)
-            dashes.append(_Dash(f=self.row_forward[rows], lat=self._col_to_right(mean_x)))
+            x, y, w, h, area = (int(q) for q in stats[i])
+            if area < c.dash_min_pixels or area > 6000:
+                continue
+            ys, xs = np.nonzero(labels[y:y + h, x:x + w] == i)
+            ys, xs = ys + y, xs + x
+            # image fill ratio of the oriented rectangle (rejects zig-zags / L-shapes)
+            (_, _), (rw, rh), _ = cv2.minAreaRect(np.stack([xs, ys], 1).astype(np.float32))
+            if area / ((rw + 1.0) * (rh + 1.0)) < c.dash_min_fill:
+                continue
+            # oriented metric geometry on the ground
+            gf, gl = self.g_f[ys, xs], self.g_lat[ys, xs]
+            (_, _), (ga, gb), _ = cv2.minAreaRect(np.stack([gf, gl], 1).astype(np.float32))
+            length, thick = max(ga, gb), min(ga, gb)
+            pix = float(gf.mean()) / self.cam.fx                # ground size of one pixel
+            if not (c.dash_min_length_m <= length <= c.dash_max_length_m):
+                continue
+            if thick > c.dash_max_thickness_m or length / max(thick, pix) < c.dash_min_aspect:
+                continue
+            # ring test: the blob must be surrounded by asphalt (not an edge line / curb)
+            pad = max(2, int(round(0.5 * min(rw, rh))) + 2)
+            x0, y0, x1, y1 = max(0, x - pad), max(0, y - pad), min(W, x + w + pad), min(H, y + h + pad)
+            blob = (labels[y0:y1, x0:x1] == i).astype(np.uint8)
+            k = 2 * pad + 1
+            ring = cv2.dilate(blob, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))) > 0
+            ring &= ~white[y0:y1, x0:x1] & self.g_valid[y0:y1, x0:x1]
+            if ring.sum() < 5 or float(road[y0:y1, x0:x1][ring].mean()) < c.dash_min_road_ring:
+                continue
+            # principal direction (oriented away from the car) and end points
+            pts = np.stack([gf, gl], 1)
+            ctr = pts.mean(axis=0)
+            evals, evecs = np.linalg.eigh(np.cov((pts - ctr).T) + 1e-12 * np.eye(2))
+            d = evecs[:, int(np.argmax(evals))]
+            if d[0] < 0:
+                d = -d
+            t = (pts[:, 0] - ctr[0]) * d[0] + (pts[:, 1] - ctr[1]) * d[1]   # (no @: spurious BLAS warnings)
+            sel = np.argsort(t)[np.linspace(0, len(t) - 1, min(len(t), 40)).astype(int)]
+            dashes.append(_Dash(f=gf[sel], lat=gl[sel], center=ctr, direction=d,
+                                near_pt=ctr + d * t.min(), far_pt=ctr + d * t.max()))
         return dashes
 
-    def _chain(self, dashes: List[_Dash], anchor: float) -> List[_Dash]:
-        """Bottom-up: start near the car / last anchor, keep the longest dash chain."""
-        c = self.cfg
-        starts = [d for d in dashes if d.near <= c.chain_start_max_forward_m
-                  and abs(d.lat_at_near() - anchor) <= c.chain_start_window_m]
-        starts.sort(key=lambda d: abs(d.lat_at_near() - anchor) + 0.5 * d.near)
-        best: List[_Dash] = []
-        for first in starts[:4]:
-            chain = self._follow(first, dashes)
-            if len(chain) > len(best):
-                best = chain
-        return best
-
     def _follow(self, first: _Dash, dashes: List[_Dash]) -> List[_Dash]:
-        """Step forward dash by dash inside a window predicted from the chain so far."""
+        """Grow a chain dash by dash along a smoothly turning path."""
         c = self.cfg
         chain = [first]
-        remaining = [d for d in dashes if d is not first and d.near > first.near - 0.02]
-        while remaining:
-            f_end = chain[-1].far
-            pts_f = np.concatenate([d.f for d in chain[-2:]])
-            pts_l = np.concatenate([d.lat for d in chain[-2:]])
-            if pts_f.max() - pts_f.min() >= 0.03:
-                slope, icpt = np.polyfit(pts_f, pts_l, 1)
-                slope = float(np.clip(slope, -2.0, 2.0))         # never predict > ~63 deg
-            else:
-                slope, icpt = 0.0, float(pts_l.mean())
-            best, best_err = None, None
-            for d in remaining:
-                gap = d.near - f_end
-                if gap < -0.02 or gap > c.chain_max_gap_m:
+        used = {id(first)}
+        end, d = first.far_pt, first.direction
+        cos_max = math.cos(math.radians(c.chain_max_turn_deg))
+        while True:
+            best, best_cost, best_exit, best_dir = None, None, None, None
+            for cand in dashes:
+                if id(cand) in used:
                     continue
-                pred = slope * d.near + icpt if pts_f.max() - pts_f.min() >= 0.03 else icpt
-                err = abs(d.lat_at_near() - pred)
-                if err <= c.chain_window_m + c.chain_window_per_m * max(gap, 0.0):
-                    if best is None or err < best_err:
-                        best, best_err = d, err
+                # enter the candidate at the end closer to the current chain end
+                if np.hypot(*(cand.near_pt - end)) <= np.hypot(*(cand.far_pt - end)):
+                    entry, exit_ = cand.near_pt, cand.far_pt
+                else:
+                    entry, exit_ = cand.far_pt, cand.near_pt
+                vec = entry - end
+                gap = float(np.hypot(vec[0], vec[1]))
+                if gap > c.chain_max_gap_m or float(vec @ d) < -0.03:
+                    continue
+                lateral = abs(vec[0] * d[1] - vec[1] * d[0])
+                if lateral > c.chain_window_m + c.chain_window_per_m * gap:
+                    continue
+                cdir = _unit(exit_ - entry)
+                if float(cdir @ d) < cos_max:
+                    continue
+                cost = lateral + 0.1 * gap
+                if best is None or cost < best_cost:
+                    best, best_cost, best_exit, best_dir = cand, cost, exit_, cdir
             if best is None:
-                break
+                return chain
+            chord = _unit(best.center - chain[-1].center)
             chain.append(best)
-            remaining = [d for d in remaining if d is not best and d.near > best.near]
-        return chain
+            used.add(id(best))
+            end, d = best_exit, _unit(best_dir + chord)
 
-    def _edge_points(self, road: np.ndarray, expected: float):
-        """Fallback: centre between the two asphalt borders, row by row (near -> far)."""
+    def _best_chain(self, dashes: List[_Dash], anchor: float) -> List[_Dash]:
         c = self.cfg
+        starts = sorted((d for d in dashes if d.near <= c.chain_start_max_forward_m
+                         and abs(d.lat_at_near()) <= c.max_near_offset_m), key=lambda d: d.near)
+        best: List[_Dash] = []
+        best_score, covered = -1e9, set()
+        for s in starts:
+            if id(s) in covered:
+                continue
+            ch = self._follow(s, dashes)
+            covered.update(id(d) for d in ch)
+            reach = float(np.hypot(*(ch[-1].far_pt - ch[0].near_pt)))
+            score = len(ch) + 2.0 * reach - c.chain_anchor_weight * abs(ch[0].lat_at_near() - anchor)
+            if score > best_score:
+                best, best_score = ch, score
+        return best
+
+    def _fit_part(self, chain: List[_Dash]) -> List[_Dash]:
+        """Leading part of the chain (within ``fit_max_reach_m`` of its first dash)."""
+        c = self.cfg
+        out: List[_Dash] = []
+        for d in chain:
+            if out and float(np.hypot(*(d.far_pt - out[0].near_pt))) > c.fit_max_reach_m:
+                break
+            out.append(d)
+        return out
+
+    def _ridge_fit(self, f: np.ndarray, lat: np.ndarray, w: np.ndarray, n_groups: int) -> np.ndarray:
+        """Weighted quadratic fit with damped (and clamped) curvature."""
+        c = self.cfg
+        w = w / w.sum()
+        X = np.stack([f * f, f, np.ones_like(f)], axis=1)
+        A = X.T @ (X * w[:, None])
+        A[0, 0] += c.ridge_curvature / max(1, n_groups) ** 2   # strong with 2-3 dashes, mild with many
+        A[1, 1] += c.ridge_slope
+        coef = np.linalg.solve(A, X.T @ (w * lat))
+        a_max = c.max_curvature / 2.0
+        if abs(coef[0]) > a_max:                        # clamp and refit the linear part
+            coef[0] = math.copysign(a_max, coef[0])
+            r = lat - coef[0] * f * f
+            X2 = X[:, 1:]
+            A2 = X2.T @ (X2 * w[:, None])
+            A2[0, 0] += c.ridge_slope
+            coef[1:] = np.linalg.solve(A2, X2.T @ (w * r))
+        return coef
+
+    def _fit_curve(self, f: np.ndarray, lat: np.ndarray, w: np.ndarray, n_groups: int):
+        """Fit lateral = poly(forward); when the chain runs more than 45 deg sideways (sharp
+        turns), fit in its own frame instead (x axis = chord from nearest to farthest point).
+        Returns (coef, curve points (N,2) as (forward, lateral) ordered near -> far, residual)."""
+        P = np.stack([f, lat], axis=1)
+        p0 = P[int(np.argmin(np.hypot(f, lat)))]
+        p1 = P[int(np.argmax(np.hypot(*(P - p0).T)))]
+        ex = _unit(p1 - p0)
+        if abs(ex[1]) < ex[0]:                # chain heads < 45 deg sideways: plain forward frame
+            ex = np.array([1.0, 0.0])
+        ey = np.array([-ex[1], ex[0]])        # proper rotation: (forward, right) -> (along, side)
+        u = (P[:, 0] - p0[0]) * ex[0] + (P[:, 1] - p0[1]) * ex[1]
+        v = (P[:, 0] - p0[0]) * ey[0] + (P[:, 1] - p0[1]) * ey[1]
+        coef = self._ridge_fit(u, v, w, n_groups)
+        resid = float(np.sqrt(np.average((np.polyval(coef, u) - v) ** 2, weights=w)))
+        us = np.linspace(float(u.min()), float(u.max()), 32)
+        vs = np.polyval(coef, us)
+        curve = p0[None, :] + us[:, None] * ex[None, :] + vs[:, None] * ey[None, :]
+        return coef, us, curve, resid
+
+    # ---------------------------------------------------- asphalt-border fallback
+    def _edge_points(self, frame: np.ndarray, expected_lat: float):
+        """Centre between the two asphalt borders, row by row in a bird's-eye view."""
+        c = self.cfg
+        bev = cv2.GaussianBlur(cv2.warpPerspective(frame, self.H, (self.bev_w, self.bev_h)), (3, 3), 0)
+        v, s = self._v_s(bev)
+        vv = v[self.valid_mask]
+        if vv.size < 100:
+            return np.zeros(0), np.zeros(0), np.zeros(0)
+        road = ((v < self._otsu(vv)) & (s < c.max_saturation) & self.valid_mask).astype(np.uint8)
+        road = cv2.morphologyEx(road, cv2.MORPH_OPEN, self.open_kernel)
+        road = (cv2.morphologyEx(road, cv2.MORPH_CLOSE, self.close_kernel) > 0) & self.valid_mask
         lane_px = self.lane_px
+        expected = (expected_lat + c.bev_lateral_max_m) / self.res - 0.5
         fwd_pts, lat_pts, wts = [], [], []
         for row in range(self.bev_h - 1, -1, -c.row_step):
             r = road[row]
@@ -279,29 +372,34 @@ class LaneDetector:
             if fwd_pts and abs(center - expected) > lane_px * 0.35:
                 break  # discontinuity: probably a different part of the track
             fwd_pts.append(self.row_forward[row])
-            lat_pts.append(float(self._col_to_right(center)))
+            lat_pts.append((center + 0.5) * self.res - c.bev_lateral_max_m)
             wts.append(w)
             expected = center
         return np.asarray(fwd_pts), np.asarray(lat_pts), np.asarray(wts)
 
-    def _ridge_fit(self, f: np.ndarray, lat: np.ndarray, w: np.ndarray, n_groups: int) -> np.ndarray:
-        """Weighted quadratic fit with damped (and clamped) curvature."""
-        c = self.cfg
-        w = w / w.sum()
-        X = np.stack([f * f, f, np.ones_like(f)], axis=1)
-        A = X.T @ (X * w[:, None])
-        A[0, 0] += c.ridge_curvature / max(1, n_groups) ** 2   # strong with 2-3 dashes, mild with many
-        A[1, 1] += c.ridge_slope
-        coef = np.linalg.solve(A, X.T @ (w * lat))
-        a_max = c.max_curvature / 2.0
-        if abs(coef[0]) > a_max:                        # clamp and refit the linear part
-            coef[0] = math.copysign(a_max, coef[0])
-            r = lat - coef[0] * f * f
-            X2 = X[:, 1:]
-            A2 = X2.T @ (X2 * w[:, None])
-            A2[0, 0] += c.ridge_slope
-            coef[1:] = np.linalg.solve(A2, X2.T @ (w * r))
-        return coef
+    # ------------------------------------------------------------- polylines
+    def _clipped_polyline(self, curve: np.ndarray, zone: np.ndarray):
+        """Project the curve into the image and keep it (near -> far) only while it is on
+        asphalt; samples outside the image (e.g. below the bottom edge) are skipped."""
+        u, v = self.cam.project_ground(curve[:, 0], -curve[:, 1])
+        ok = np.isfinite(u) & np.isfinite(v)
+        ui = np.round(np.where(ok, u, -1)).astype(int)
+        vi = np.round(np.where(ok, v, -1)).astype(int)
+        inside = ok & (ui >= 0) & (ui < self.cam.w) & (vi >= self.y0) & (vi < self.cam.h)
+        on_road = np.zeros(len(ui), bool)
+        on_road[inside] = zone[vi[inside] - self.y0, ui[inside]]
+        keep = []
+        for k in range(len(ui)):
+            if not inside[k]:
+                if keep:
+                    break        # left the image after entering it
+                continue
+            if not on_road[k]:
+                break            # left the asphalt: never draw onto curbs, walls or desks
+            keep.append(k)
+        pts = np.stack([ui, vi], axis=1)[keep].astype(np.int32)
+        share = float(on_road[inside].mean()) if inside.any() else 0.0
+        return pts, share
 
     # --------------------------------------------------------------------- main
     def detect(self, frame: Optional[np.ndarray]) -> LaneEstimate:
@@ -315,82 +413,91 @@ class LaneDetector:
             return self._fallback()
         if frame.shape[1] != self.cam.w or frame.shape[0] != self.cam.h:
             frame = cv2.resize(frame, (self.cam.w, self.cam.h), interpolation=cv2.INTER_AREA)
-
-        bev = cv2.warpPerspective(frame, self.H, (self.bev_w, self.bev_h), flags=cv2.INTER_LINEAR)
-        seg = self._segment(bev)
+        c = self.cfg
+        seg = self._segment(frame[self.y0:])
         if seg is None:
             self.last_mask = self.last_white = None
             return self._fallback()
         road, white = seg
         self.last_mask, self.last_white = road, white
-        c = self.cfg
+        zone = cv2.dilate((road | white).astype(np.uint8), self.zone_kernel) > 0
 
-        recent = self.last.n_points > 0 and self.last.frames_since_valid < 5
+        recent = self.last.valid and self.last.frames_since_valid == 0 and self.last.n_points > 0
         anchor = self.last.near_lateral_m if recent else 0.0
 
-        # -- 1) dash chain ---------------------------------------------------
-        dashes = self._find_dashes(white)
-        chain = self._chain(dashes, anchor)
+        # -- 1) global dash chain ------------------------------------------------
+        dashes = self._find_dashes(white, road)
+        chain = self._best_chain(dashes, anchor)
         self.last_dashes, self.last_chain = dashes, chain
-        source = "none"
+        chain = self._fit_part(chain)
+        est = None
         if len(chain) >= c.chain_min_dashes:
             f = np.concatenate([d.f for d in chain])
             lat = np.concatenate([d.lat for d in chain])
             w = np.concatenate([np.full(len(d.f), 1.0 / len(d.f)) for d in chain])
-            n_groups, source = len(chain), "dashes"
-        elif c.edge_fallback:
-            # -- 2) fallback: centre between the asphalt borders -----------------
-            f, lat, w = self._edge_points(road, (anchor + c.bev_lateral_max_m) / self.res - 0.5)
-            if len(f) < c.min_valid_rows:
-                return self._fallback()
-            n_groups, source = max(2, len(f) // 8), "edges"
-        else:
-            return self._fallback()
+            est = self._estimate(f, lat, w, len(chain), "dashes", zone, recent)
+        if est is not None:
+            self._dash_miss = 0
+            self._last_dash_est = est
+            self.last = est
+            return est
 
-        if (f.min() > c.max_start_forward_m and source == "edges") or f.max() - f.min() < c.min_forward_span_m:
-            return self._fallback()   # nothing lane-like right in front of the car
+        # -- 2) brief loss: hold the last dash curve with decaying confidence -----
+        self._dash_miss += 1
+        if self._dash_miss < c.hold_frames and self._last_dash_est is not None:
+            held = replace(self._last_dash_est, source="hold",
+                           confidence=self._last_dash_est.confidence * c.hold_decay ** self._dash_miss)
+            self.last = held
+            return held
 
-        coef = self._ridge_fit(f, lat, w, n_groups)
-        resid = float(np.sqrt(np.average((np.polyval(coef, f) - lat) ** 2, weights=w)))
-        near_lat = float(np.polyval(coef, f.min()))
-        if abs(near_lat) > c.max_near_offset_m or resid > c.max_fit_residual_m:
-            return self._fallback()   # irregular blob (e.g. plain floor), not our lane
+        # -- 3) long loss: asphalt-border midpoint, only if it stays on asphalt ----
+        if c.edge_fallback:
+            f, lat, w = self._edge_points(frame, anchor)
+            if len(f) >= c.min_valid_rows and f.min() <= c.max_start_forward_m:
+                est = self._estimate(f, lat, w, max(2, len(f) // 8), "edges", zone, recent)
+                if est is not None:
+                    self.last = est
+                    return est
+        return self._fallback()
 
-        look = min(c.lookahead_m, float(f.max()) + 0.1)
+    def _estimate(self, f, lat, w, n_groups, source, zone, recent) -> Optional[LaneEstimate]:
+        c = self.cfg
+        i0 = int(np.argmin(np.hypot(f, lat)))
+        reach = float(np.hypot(f - f[i0], lat - lat[i0]).max())
+        if reach < c.min_forward_span_m:
+            return None
+        coef, us, curve, resid = self._fit_curve(f, lat, w, n_groups)
+        if abs(float(curve[0, 1])) > c.max_near_offset_m or resid > c.max_fit_residual_m:
+            return None   # irregular blob (e.g. plain floor), not our lane
+        poly, inside = self._clipped_polyline(curve, zone)
+        if source == "edges" and inside < c.edge_min_inside:
+            return None   # fallback curve leaves the asphalt (wall, desk, curb): reject
 
-        # -- temporal smoothing: clamp the jump, then EMA on the curve itself --
-        prev = self._prev_coef if (self._prev_coef is not None and recent) else None
+        dist = np.hypot(curve[:, 0], curve[:, 1])
+        il = int(np.argmax(dist >= c.lookahead_m)) if (dist >= c.lookahead_m).any() else len(dist) - 1
+        ih = int(np.argmax(dist >= c.heading_at_m)) if (dist >= c.heading_at_m).any() else 0
+        ih = min(ih, len(curve) - 2)
+        tang = curve[ih + 1] - curve[ih]
+        heading = float(np.clip(math.atan2(tang[1], max(tang[0], 1e-6)), -1.4, 1.4))
+        slope = 2 * coef[0] * us[il] + coef[1]
+        curvature = float(2 * coef[0] / (1 + slope ** 2) ** 1.5)
+        lat_l = float(curve[il, 1])
+
+        # temporal smoothing of the outputs: generous jump clamp + light EMA
+        prev = self.last if recent else None
         if prev is not None:
-            jump = float(np.polyval(coef, look) - np.polyval(prev, look))
-            if abs(jump) > c.max_jump_m:
-                coef = prev + (coef - prev) * (c.max_jump_m / abs(jump))
-            coef = c.smoothing * coef + (1.0 - c.smoothing) * prev
-        self._prev_coef = coef
-        a, b, _ = coef
-
-        lat_l = float(np.polyval(coef, look))
-        slope = 2 * a * look + b
-        curvature = float(2 * a / (1 + slope ** 2) ** 1.5)
-        f_head = max(float(f.min()), c.heading_at_m)
-        heading = float(math.atan(2 * a * f_head + b))   # lane direction near the car
+            lat_l = prev.lateral_m + float(np.clip(lat_l - prev.lateral_m, -c.max_jump_m, c.max_jump_m))
+            k = c.smoothing
+            lat_l = k * lat_l + (1 - k) * prev.lateral_m
+            heading = k * heading + (1 - k) * prev.heading
+            curvature = k * curvature + (1 - k) * prev.curvature
         cte = float(np.clip(lat_l / (c.lane_width_m / 2.0), -1.0, 1.0))
-
         if source == "dashes":
-            confidence = min(1.0, len(chain) / 3.0)
+            confidence = min(1.0, n_groups / 3.0)
         else:
-            expected_rows = self.bev_h / c.row_step
-            confidence = float(min(1.0, len(f) / (0.6 * expected_rows)) * (0.5 + 0.5 * w.mean()) * 0.8)
-
-        # draw only where the lane was actually seen (no extrapolation upwards)
-        fs = np.linspace(max(float(f.min()), c.bev_forward_min_m), float(f.max()), 24)
-        u, v = self.cam.project_ground(fs, -np.polyval(coef, fs))
-        poly = np.stack([u, v], axis=1)
-        poly = poly[np.isfinite(poly).all(axis=1)]
-        est = LaneEstimate(valid=True, confidence=confidence, cte=cte, heading=heading,
-                           curvature=curvature, lateral_m=lat_l,
-                           polyline=np.round(poly).astype(np.int32),
-                           image_size=(self.cam.w, self.cam.h), frames_since_valid=0, n_points=len(f),
-                           near_lateral_m=float(np.polyval(coef, f.min())), fit_residual_m=resid,
-                           source=source, n_dashes=len(chain) if source == "dashes" else 0)
-        self.last = est
-        return est
+            confidence = float(min(1.0, len(f) / (0.6 * self.bev_h / c.row_step)) * (0.5 + 0.5 * w.mean()) * 0.8)
+        return LaneEstimate(valid=True, confidence=confidence, cte=cte, heading=heading,
+                            curvature=curvature, lateral_m=lat_l, polyline=poly,
+                            image_size=(self.cam.w, self.cam.h), frames_since_valid=0, n_points=len(f),
+                            near_lateral_m=float(curve[0, 1]), fit_residual_m=resid,
+                            source=source, n_dashes=n_groups if source == "dashes" else 0)

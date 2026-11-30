@@ -33,7 +33,8 @@ def render_overlay(frame: np.ndarray, estimate: Optional[LaneEstimate], wheel: f
         sx = w / float(estimate.image_size[0])
         sy = h / float(estimate.image_size[1])
         pts = (estimate.polyline.astype(np.float64) * [sx, sy]).round().astype(np.int32)
-        color = cfg.line_color_bgr if estimate.valid else (0, 160, 160)   # dim yellow = stale
+        live = estimate.valid and getattr(estimate, "source", "") != "hold"
+        color = cfg.line_color_bgr if live else (0, 160, 160)   # dim yellow = held / stale
         cv2.polylines(out, [pts.reshape(-1, 1, 2)], False, color,
                       max(1, int(cfg.line_thickness * s)), cv2.LINE_AA)
 

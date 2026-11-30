@@ -18,3 +18,5 @@ recordings/**/*.avi
 # Never ignore the read-only course starter
 !starter/
 data/
+demo_gate/
+recordings/
