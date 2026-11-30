@@ -58,9 +58,11 @@ FPV Video Feed ──▶ Lane Center Detection ──▶ Control Loop (Wheel & S
 ├── docs/          # SRS document, simulation review, testing strategy, final results
 ├── src/           # Vision pipeline, control loop, overlay renderer, CSV logger
 ├── sim/           # FPV simulation environment and controller bridge
+├── starter/       # Read-only course starter reference (WiFi FPV car control & sample videos)
 ├── tests/         # Unit tests and benchmark scripts
 ├── recordings/    # Sample race outputs (original video, overlay video, CSV logs)
 └── README.md
+
 ```
 
 ---
