@@ -114,7 +114,7 @@ python src/main.py --mode sim --track primary --duration 60 --record
 - [x] Software Requirements Specification (`docs/SRS.md`)
 - [x] Technical review of FPV simulations (`docs/simulation_review.md`)
 - [x] Matching FPV simulation + autonomous control loop (**Hardware Gate 1**)
-- [ ] Real FPV video lane-center & control overlay (**Hardware Gate 2**)
+- [x] Real FPV video lane-center & control overlay (**Hardware Gate 2**)
 - [x] Training, benchmarking, and testing strategy (`docs/testing_strategy.md`)
 - [ ] Recorded race runs (Original video + Overlay video + CSV logs)
 - [ ] Live class demo and final results summary (`docs/results.md`)
