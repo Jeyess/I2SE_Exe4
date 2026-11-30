@@ -1,1 +1,19 @@
+# OS / editor
 .DS_Store
+.vscode/
+.idea/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated race recordings (large videos); keep the folder itself
+recordings/**/*.mp4
+recordings/**/*.avi
+!recordings/.gitkeep
+
+# Never ignore the read-only course starter
+!starter/

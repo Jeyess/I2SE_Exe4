@@ -1,0 +1,185 @@
+"""Single source of truth for every tunable parameter.
+
+Change lighting thresholds, PID gains, speeds, camera geometry or the RC
+car's network settings here (or in an optional JSON override file, see
+``load_config``) -- never in the algorithm code.
+
+Units: distances in metres, angles in degrees, time in seconds.
+Control convention used everywhere in this project:
+    wheel: 0..100   (50 = straight, <50 = left, >50 = right)
+    speed: 0..100   (0 = stopped, forward only)
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from pathlib import Path
+from typing import Any, Optional, Union
+
+
+@dataclass
+class CameraConfig:
+    """Pinhole model of the roof-mounted FPV camera.
+
+    Defaults were matched by eye to ``starter/video/*.mp4``: the lens sits
+    ~6 cm above the floor, the far floor/wall line is at ~55 % of the frame
+    height (camera tilted ~4 deg *up*) and the field of view is very wide.
+    """
+
+    width: int = 640            # processing resolution (frames are resized to this)
+    height: int = 360
+    hfov_deg: float = 110.0     # horizontal field of view
+    pitch_deg: float = -4.0     # downward tilt of the optical axis (negative = up)
+    height_m: float = 0.06      # lens height above the ground plane
+
+
+@dataclass
+class VisionConfig:
+    # Bird's-eye-view (BEV) region on the ground, in the car frame.
+    bev_forward_min_m: float = 0.10
+    bev_forward_max_m: float = 0.80
+    bev_lateral_max_m: float = 0.60
+    bev_resolution_m: float = 0.005       # metres per BEV pixel
+    row_step: int = 2                     # analyse every n-th BEV row
+
+    lane_width_m: float = 0.30            # drivable asphalt width (edge to edge)
+    min_width_ratio: float = 0.55         # plausible measured width / lane width
+    max_width_ratio: float = 1.60
+
+    # "Road" = dark (V below an adaptive Otsu threshold) and unsaturated.
+    max_saturation: int = 90              # HSV S above this is never road (red curbs, grass)
+    min_otsu_contrast: float = 35.0       # below this the V-histogram is not bimodal
+    otsu_offset: float = 0.0              # bias added to the Otsu threshold
+    close_kernel_m: float = 0.05          # bridges the dashed centre line
+
+    lookahead_m: float = 0.35             # CTE and curvature are evaluated here
+    heading_at_m: float = 0.15            # heading error is measured near the car
+    min_valid_rows: int = 8               # fewer usable rows -> low confidence
+    max_start_forward_m: float = 0.30     # a real lane starts right in front of the car
+    min_forward_span_m: float = 0.12      # ... and continues for at least this far
+    max_near_offset_m: float = 0.20       # ... roughly under the car (else: not our lane)
+    max_fit_residual_m: float = 0.06      # centre points must form a smooth curve
+    smoothing: float = 0.65               # EMA weight of the newest estimate (1 = none)
+    min_confidence: float = 0.15
+
+
+@dataclass
+class ControllerConfig:
+    # Steering PID on e = cte + heading_gain * heading_error (both normalised).
+    # Tuned by headless grid search (see docs/results.md): ~2 cm mean lateral error.
+    kp: float = 0.45
+    ki: float = 0.02
+    kd: float = 0.02
+    heading_gain: float = 0.3
+    curvature_ff: float = 0.0            # feed-forward steering per (1/m) of curvature (+ = right)
+    integral_limit: float = 0.5
+    max_wheel_rate: float = 900.0        # max |d wheel / dt| in %/s (smoothness)
+
+    # Dynamic speed (percent).
+    max_speed: float = 85.0
+    min_speed: float = 35.0
+    steer_slowdown: float = 0.55         # 0..1 speed loss at full steering lock
+    curvature_slowdown: float = 0.55     # 0..1 speed loss at curvature_ref
+    curvature_ref: float = 3.0           # 1/m ("sharp" corner)
+    low_confidence_speed: float = 25.0
+    lost_timeout_s: float = 0.5          # no valid lane for this long -> stop
+
+
+@dataclass
+class SimConfig:
+    fps: int = 30
+    mat_px_per_m: int = 400              # texture resolution of the generated track mat
+    wheelbase_m: float = 0.08
+    max_steer_deg: float = 28.0
+    max_speed_mps: float = 1.2           # speed=100% in metres/second
+    steer_latency_s: float = 0.06        # pure transport delay of steering commands
+    steer_time_const_s: float = 0.05     # first-order steering servo lag
+    accel_time_const_s: float = 0.25     # first-order throttle response
+    offtrack_margin_m: float = 0.0       # violation when |lateral| > lane_half_width + margin
+    render_max_dist_m: float = 6.0
+    race_duration_s: float = 60.0
+    noise_std: float = 4.0               # per-frame camera noise (0 disables)
+
+
+@dataclass
+class CarConfig:
+    """Network + packet protocol of the "Tech FPV Car" (see starter/beginner_car_control.py)."""
+
+    ip: str = "172.16.11.1"
+    control_port: int = 23458
+    rtsp_url: str = "rtsp://172.16.11.1/live/ch00_1"
+    base_packet_hex: str = "ca 47 d5 00 00 00 00 00 66 80 80 80 00 00 80 99"
+    steering_byte_offset: int = 9
+    throttle_byte_offset: int = 10
+    checksum_byte_offset: int = 14
+    checksum_input_offsets: tuple = (9, 10, 11)
+
+    steering_center: int = 0x80
+    steering_min: int = 0x40             # full lock at wheel = 0 (left)
+    steering_max: int = 0xC0             # full lock at wheel = 100 (right)
+    steering_invert: bool = False        # flip if the car steers the wrong way
+
+    throttle_stop: int = 0x80
+    throttle_min_moving: int = 0x84      # smallest byte that overcomes static friction
+    throttle_max: int = 0x9A             # byte sent at speed = 100 (raise carefully!)
+    throttle_invert: bool = False        # flip if "forward" drives backward
+
+    heartbeat_hz: float = 20.0
+    stop_repeats: int = 10
+    fallback_fps: float = 25.0           # used when the stream does not report FPS
+
+
+@dataclass
+class OverlayConfig:
+    line_color_bgr: tuple = (0, 255, 255)   # yellow
+    text_color_bgr: tuple = (0, 255, 0)     # green
+    line_thickness: int = 4
+    font_scale: float = 0.8
+
+
+@dataclass
+class RecorderConfig:
+    root_dir: str = "recordings"
+    fourcc: str = "mp4v"
+    queue_size: int = 64                    # frames buffered for the writer thread
+
+
+@dataclass
+class Config:
+    camera: CameraConfig = field(default_factory=CameraConfig)
+    vision: VisionConfig = field(default_factory=VisionConfig)
+    controller: ControllerConfig = field(default_factory=ControllerConfig)
+    sim: SimConfig = field(default_factory=SimConfig)
+    car: CarConfig = field(default_factory=CarConfig)
+    overlay: OverlayConfig = field(default_factory=OverlayConfig)
+    recorder: RecorderConfig = field(default_factory=RecorderConfig)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _apply(obj: Any, overrides: dict) -> None:
+    valid = {f.name: f for f in fields(obj)}
+    for key, value in overrides.items():
+        if key not in valid:
+            raise KeyError(f"Unknown config key '{key}' for {type(obj).__name__}")
+        current = getattr(obj, key)
+        if is_dataclass(current) and isinstance(value, dict):
+            _apply(current, value)
+        elif isinstance(current, tuple):
+            setattr(obj, key, tuple(value))
+        else:
+            setattr(obj, key, type(current)(value) if current is not None else value)
+
+
+def load_config(path: Optional[Union[str, Path]] = None) -> Config:
+    """Default config, optionally overridden by a (partial) JSON file, e.g.
+
+    {"vision": {"lane_width_m": 0.25}, "car": {"ip": "192.168.1.1"}}
+    """
+    cfg = Config()
+    if path:
+        with open(path, "r", encoding="utf-8") as fh:
+            _apply(cfg, json.load(fh))
+    return cfg

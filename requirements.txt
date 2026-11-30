@@ -1,0 +1,5 @@
+# Python 3.10+ recommended (also runs on 3.9). No GPU required.
+opencv-python>=4.8
+numpy>=1.24
+pygame>=2.5
+pytest>=7.4

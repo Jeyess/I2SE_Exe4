@@ -81,9 +81,30 @@ python -m venv .venv
 source .venv/bin/activate   # On Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
-# 3. Run the overlay demo on a sample FPV video
-python src/main.py --input recordings/sample_fpv.mp4 --show-overlay
+# 3. Watch the car race itself in the FPV simulator
+python src/main.py --mode sim --track primary --duration 60 --record
 ```
+
+---
+
+## Usage
+
+| What | Command |
+| :--- | :--- |
+| Simulator race (autonomous, window + minimap) | `python src/main.py --mode sim --track primary --duration 60 --record` |
+| Unseen track (generalization) | `python src/main.py --mode sim --track unseen --duration 60 --record` |
+| Simulator, manual keyboard driving (WASD / arrows) | `python src/main.py --mode sim --manual` |
+| Headless sim benchmark (no window, fast) | `python src/main.py --mode sim --track unseen --headless` |
+| Real FPV video overlay (Hardware Gate 1) | `python src/main.py --mode video --input starter/video/20260629103348.mp4 --record --show-overlay` |
+| Live physical RC car (car WiFi: RTSP video + UDP drive) | `python src/main.py --mode live --record` |
+| Live mode with a local webcam instead of the car feed | `python src/main.py --mode live --camera 0` |
+| Test suite | `pytest -v` |
+
+**Kill switch:** `ESC`, `q` or `SPACE` sets `Speed = 0`, `Wheel = 50`, disconnects and flushes the recordings.
+
+**Recordings:** `--record` writes `recordings/<timestamp>_<mode>/original.mp4`, `overlay.mp4` and `commands.csv` (`time,frame,wheel,speed`), with one row per video frame at the source frame rate.
+
+**Tuning:** all thresholds, PID gains, speeds, camera geometry and the car's IP/ports are in [`src/config.py`](src/config.py). To override them without editing code, pass a partial JSON file such as `{"vision": {"lane_width_m": 0.25}, "car": {"ip": "192.168.1.1"}}` with `--config my.json`.
 
 ---
 
