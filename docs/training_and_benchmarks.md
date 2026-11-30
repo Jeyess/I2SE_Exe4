@@ -79,12 +79,12 @@ Evaluated during TA sessions and the live classroom demo:
 
 ## 5. Benchmark Results Log
 
-**Tuned Controller Baseline (PID v1.0):** `Kp = 0.45`, `Ki = 0.02`, `Kd = 0.02`, curvature feed-forward = `0` (calibrated from simulator search; virtual camera calibrated to starter footage: `6 cm` height, `110°` FOV, `4°` upward tilt).
+**Tuned Controller Baseline (PID v1.1):** `Kp = 0.45`, `Ki = 0.02`, `Kd = 0.02`, curvature feed-forward = `0`, image-space bottom-anchored dash tracker (`roi_top_frac = 0.55`, bottom `25%` anchor corridor, `5.1 ms` avg latency on 1080p).
 
-| Run ID | Environment (Sim / Real) | Track | Controller Version | Laps in 60s | Off-Track Count | Avg Latency (ms) | Mean CTE | Notes |
-| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| `RUN-01` | Sim | `track_primary` | PID v1.0 (`Kp=0.45, Ki=0.02, Kd=0.02`) | 7 (~7.7 s/lap) | 0 | ~1.3 ms | 2.2 cm | Baseline pass; 150/150 frame & CSV sync verified on 5s run |
-| `RUN-02` | Sim | `track_unseen` | PID v1.0 (`Kp=0.45, Ki=0.02, Kd=0.02`) | 6 (~9.3 s/lap) | 0 | ~1.3 ms | 3.0 cm | Generalization pass (0 code changes) |
-| `RUN-03` | Real (Offline Video) | Starter Lab Clip (`20260629103348.mp4`) | Vision + PID v1.0 | N/A | N/A | ~2.7 ms | N/A | 1505/1505 frames synced @ 25.02 FPS (170 FPS throughput); no track mat in clip (~24% grey-floor false positives) — pending track-mat footage |
-| `RUN-04` | Real (Offline Video) | Track Mat Footage | Vision + PID v1.x | N/A | N/A | — | — | Pending real track-mat video for Hardware Gate 1 |
-| `RUN-05` | Real (Live RC Car) | TA / Class Track | PID v1.x | — | — | — | — | Pending live bench test & race demo |
+| Run ID | Environment (Sim / Real) | Track | Controller Version | Laps in 60s | Off-Track Count | Avg Latency (ms) | Mean CTE / Accuracy | Notes |
+| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :--- | :--- |
+| `RUN-01` | Sim | `track_primary` | Vision + PID v1.1 | 8 (~7.5 s/lap) | 0 | ~1.3 ms | 2.2 cm | Baseline pass; 150/150 frame & CSV sync verified |
+| `RUN-02` | Sim | `track_unseen` | Vision + PID v1.1 | 7 (~8.6 s/lap) | 0 | ~1.3 ms | 3.0 cm | Generalization pass (0 code changes) |
+| `RUN-03` | Real (Offline Video) | Starter Lab Clip (`20260629103348.mp4`) | Vision + PID v1.0 | N/A | N/A | ~2.7 ms | N/A | 1505/1505 frames synced @ 25.02 FPS; no track mat in clip |
+| `RUN-04` | Real (Offline Video) | Classroom Track Mat (`data/track_mat.mp4`) | Vision + PID v1.1 | N/A | N/A | ~5.1 ms (6.5 ms p95) | 100% valid frames (3.2 px median error) | Hardware Gate 1 pass; 736/736 frames synced @ 133 FPS throughput; bottom-anchor prevents parallel-lane jumps |
+| `RUN-05` | Real (Live RC Car) | TA / Class Track | Vision + PID v1.1 | — | — | — | — | Pending live bench test & race demo |

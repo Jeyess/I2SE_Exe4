@@ -69,6 +69,11 @@ class _Dash:
     direction: np.ndarray    # unit vector (df, dlat), df >= 0
     near_pt: np.ndarray      # end closer to the car
     far_pt: np.ndarray
+    y_bottom: int = 0        # lowest image row of the blob (full-frame pixels)
+    y_top: int = 0           # highest image row of the blob
+    x_bottom: float = 0.0    # image column at that row
+    area_px: int = 0         # blob size in image pixels (near dashes are large)
+    img_tilt_deg: float = 0.0  # image orientation, degrees away from vertical
 
     @property
     def near(self) -> float:
@@ -126,6 +131,9 @@ class LaneDetector:
         self.last = LaneEstimate(image_size=(w, h))
         self._last_dash_est: Optional[LaneEstimate] = None
         self._dash_miss = c.hold_frames          # "no dashes seen yet"
+        self._last_dash_curve: Optional[np.ndarray] = None
+        self._curve: Optional[np.ndarray] = None  # ground curve of the latest estimate
+        self._anchor_x: Optional[float] = None    # image column of the last bottom anchor
         # debug views: image-ROI masks, accepted dashes, chosen chain
         self.last_mask: Optional[np.ndarray] = None
         self.last_white: Optional[np.ndarray] = None
@@ -216,8 +224,14 @@ class LaneDetector:
                 d = -d
             t = (pts[:, 0] - ctr[0]) * d[0] + (pts[:, 1] - ctr[1]) * d[1]   # (no @: spurious BLAS warnings)
             sel = np.argsort(t)[np.linspace(0, len(t) - 1, min(len(t), 40)).astype(int)]
+            yb = int(ys.max())
+            ix, iy = xs - xs.mean(), ys - ys.mean()
+            tilt = 0.5 * math.degrees(math.atan2(2.0 * float((ix * iy).sum()),
+                                                 float((iy * iy).sum() - (ix * ix).sum())))
             dashes.append(_Dash(f=gf[sel], lat=gl[sel], center=ctr, direction=d,
-                                near_pt=ctr + d * t.min(), far_pt=ctr + d * t.max()))
+                                near_pt=ctr + d * t.min(), far_pt=ctr + d * t.max(),
+                                y_bottom=yb + self.y0, y_top=int(ys.min()) + self.y0, x_bottom=float(xs[ys >= yb - 2].mean()),
+                                area_px=area, img_tilt_deg=abs(tilt)))
         return dashes
 
     def _follow(self, first: _Dash, dashes: List[_Dash]) -> List[_Dash]:
@@ -227,6 +241,8 @@ class LaneDetector:
         used = {id(first)}
         end, d = first.far_pt, first.direction
         cos_max = math.cos(math.radians(c.chain_max_turn_deg))
+        upper_half = self.y0 + (self.cam.h - self.y0) // 2
+        max_gap_px = c.max_link_gap_frac * self.cam.h
         while True:
             best, best_cost, best_exit, best_dir = None, None, None, None
             for cand in dashes:
@@ -247,6 +263,9 @@ class LaneDetector:
                 cdir = _unit(exit_ - entry)
                 if float(cdir @ d) < cos_max:
                     continue
+                if (cand.y_bottom < upper_half and cand.img_tilt_deg > c.horizontal_deg
+                        and chain[-1].y_top - cand.y_bottom > max_gap_px):
+                    continue     # jump across a verge onto a distant horizontal road
                 cost = lateral + 0.1 * gap
                 if best is None or cost < best_cost:
                     best, best_cost, best_exit, best_dir = cand, cost, exit_, cdir
@@ -257,10 +276,23 @@ class LaneDetector:
             used.add(id(best))
             end, d = best_exit, _unit(best_dir + chord)
 
-    def _best_chain(self, dashes: List[_Dash], anchor: float) -> List[_Dash]:
+    def _foreground(self, dashes: List[_Dash], anchor_x: float) -> List[_Dash]:
+        """Dashes reaching the bottom anchor zone, inside the corridor around the anchor."""
         c = self.cfg
-        starts = sorted((d for d in dashes if d.near <= c.chain_start_max_forward_m
-                         and abs(d.lat_at_near()) <= c.max_near_offset_m), key=lambda d: d.near)
+        y_min = c.anchor_min_y_frac * self.cam.h
+        half = c.anchor_corridor_frac * self.cam.w
+        return [d for d in dashes if d.y_bottom >= y_min and abs(d.x_bottom - anchor_x) <= half]
+
+    def _best_chain(self, dashes: List[_Dash], anchor_x: float) -> Tuple[List[_Dash], bool]:
+        """Chain to follow, and whether it starts in the foreground anchor zone."""
+        c = self.cfg
+        fg = self._foreground(dashes, anchor_x)
+        if fg:
+            starts = fg                     # bottom-anchor priority: never start higher up
+        else:
+            starts = [d for d in dashes if d.near <= c.chain_start_max_forward_m
+                      and abs(d.lat_at_near()) <= c.max_near_offset_m]
+        starts = sorted(starts, key=lambda d: -d.y_bottom)
         best: List[_Dash] = []
         best_score, covered = -1e9, set()
         for s in starts:
@@ -268,11 +300,14 @@ class LaneDetector:
                 continue
             ch = self._follow(s, dashes)
             covered.update(id(d) for d in ch)
-            reach = float(np.hypot(*(ch[-1].far_pt - ch[0].near_pt)))
-            score = len(ch) + 2.0 * reach - c.chain_anchor_weight * abs(ch[0].lat_at_near() - anchor)
+            # big (near) dashes dominate; starting low in the frame is rewarded; the
+            # previous anchor only breaks ties
+            score = (sum(math.sqrt(d.area_px) for d in ch)
+                     + c.chain_bottom_weight * ch[0].y_bottom / self.cam.h
+                     - c.chain_anchor_weight * abs(ch[0].x_bottom - anchor_x) / self.cam.w)
             if score > best_score:
                 best, best_score = ch, score
-        return best
+        return best, bool(fg)
 
     def _fit_part(self, chain: List[_Dash]) -> List[_Dash]:
         """Leading part of the chain (within ``fit_max_reach_m`` of its first dash)."""
@@ -303,7 +338,8 @@ class LaneDetector:
             coef[1:] = np.linalg.solve(A2, X2.T @ (w * r))
         return coef
 
-    def _fit_curve(self, f: np.ndarray, lat: np.ndarray, w: np.ndarray, n_groups: int):
+    def _fit_curve(self, f: np.ndarray, lat: np.ndarray, w: np.ndarray, n_groups: int,
+                   extend_m: float = 0.0):
         """Fit lateral = poly(forward); when the chain runs more than 45 deg sideways (sharp
         turns), fit in its own frame instead (x axis = chord from nearest to farthest point).
         Returns (coef, curve points (N,2) as (forward, lateral) ordered near -> far, residual)."""
@@ -318,7 +354,7 @@ class LaneDetector:
         v = (P[:, 0] - p0[0]) * ey[0] + (P[:, 1] - p0[1]) * ey[1]
         coef = self._ridge_fit(u, v, w, n_groups)
         resid = float(np.sqrt(np.average((np.polyval(coef, u) - v) ** 2, weights=w)))
-        us = np.linspace(float(u.min()), float(u.max()), 32)
+        us = np.linspace(float(u.min()), float(u.max()) + extend_m, 32)
         vs = np.polyval(coef, us)
         curve = p0[None, :] + us[:, None] * ex[None, :] + vs[:, None] * ey[None, :]
         return coef, us, curve, resid
@@ -424,10 +460,11 @@ class LaneDetector:
 
         recent = self.last.valid and self.last.frames_since_valid == 0 and self.last.n_points > 0
         anchor = self.last.near_lateral_m if recent else 0.0
+        anchor_x = self._anchor_x if (recent and self._anchor_x is not None) else self.cam.w / 2.0
 
-        # -- 1) global dash chain ------------------------------------------------
+        # -- 1) dash chain with bottom-anchor priority ---------------------------
         dashes = self._find_dashes(white, road)
-        chain = self._best_chain(dashes, anchor)
+        chain, from_fg = self._best_chain(dashes, anchor_x)
         self.last_dashes, self.last_chain = dashes, chain
         chain = self._fit_part(chain)
         est = None
@@ -436,16 +473,26 @@ class LaneDetector:
             lat = np.concatenate([d.lat for d in chain])
             w = np.concatenate([np.full(len(d.f), 1.0 / len(d.f)) for d in chain])
             est = self._estimate(f, lat, w, len(chain), "dashes", zone, recent)
+        elif (len(chain) == 1 and from_fg and chain[0].area_px >= c.single_dash_min_area_px
+              and float(np.hypot(*(chain[0].far_pt - chain[0].near_pt))) >= c.single_dash_min_length_m):
+            # tight turn with one big foreground dash: follow it (and extrapolate a bit)
+            d = chain[0]
+            est = self._estimate(d.f, d.lat, np.ones(len(d.f)), 1, "dashes", zone, recent,
+                                 extend_m=c.single_dash_extrapolate_m)
         if est is not None:
             self._dash_miss = 0
             self._last_dash_est = est
+            self._last_dash_curve = self._curve
+            self._anchor_x = chain[0].x_bottom
             self.last = est
             return est
 
         # -- 2) brief loss: hold the last dash curve with decaying confidence -----
+        #       (re-clipped to the *current* asphalt, so a mat bump cannot lift it onto the wall)
         self._dash_miss += 1
         if self._dash_miss < c.hold_frames and self._last_dash_est is not None:
-            held = replace(self._last_dash_est, source="hold",
+            poly, _ = self._clipped_polyline(self._last_dash_curve, zone)
+            held = replace(self._last_dash_est, source="hold", polyline=poly,
                            confidence=self._last_dash_est.confidence * c.hold_decay ** self._dash_miss)
             self.last = held
             return held
@@ -460,13 +507,14 @@ class LaneDetector:
                     return est
         return self._fallback()
 
-    def _estimate(self, f, lat, w, n_groups, source, zone, recent) -> Optional[LaneEstimate]:
+    def _estimate(self, f, lat, w, n_groups, source, zone, recent,
+                  extend_m: float = 0.0) -> Optional[LaneEstimate]:
         c = self.cfg
         i0 = int(np.argmin(np.hypot(f, lat)))
         reach = float(np.hypot(f - f[i0], lat - lat[i0]).max())
-        if reach < c.min_forward_span_m:
+        if reach + extend_m < c.min_forward_span_m:
             return None
-        coef, us, curve, resid = self._fit_curve(f, lat, w, n_groups)
+        coef, us, curve, resid = self._fit_curve(f, lat, w, n_groups, extend_m)
         if abs(float(curve[0, 1])) > c.max_near_offset_m or resid > c.max_fit_residual_m:
             return None   # irregular blob (e.g. plain floor), not our lane
         poly, inside = self._clipped_polyline(curve, zone)
@@ -492,8 +540,9 @@ class LaneDetector:
             heading = k * heading + (1 - k) * prev.heading
             curvature = k * curvature + (1 - k) * prev.curvature
         cte = float(np.clip(lat_l / (c.lane_width_m / 2.0), -1.0, 1.0))
+        self._curve = curve
         if source == "dashes":
-            confidence = min(1.0, n_groups / 3.0)
+            confidence = min(1.0, max(n_groups, 1.5) / 3.0)   # one big foreground dash = 0.5
         else:
             confidence = float(min(1.0, len(f) / (0.6 * self.bev_h / c.row_step)) * (0.5 + 0.5 * w.mean()) * 0.8)
         return LaneEstimate(valid=True, confidence=confidence, cte=cte, heading=heading,

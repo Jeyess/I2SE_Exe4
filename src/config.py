@@ -70,8 +70,24 @@ class VisionConfig:
     chain_max_turn_deg: float = 45.0          # max direction change between linked dashes
     chain_min_dashes: int = 2
     fit_max_reach_m: float = 0.70             # fit only dashes within this distance of the first one
-    chain_anchor_weight: float = 0.8          # tie-breaker: score penalty per metre from last anchor
     max_near_offset_m: float = 0.30           # chain must start roughly in front of the car
+
+    # --- Bottom-anchor priority (image space: robust to camera pitch on mat bumps) ---
+    # If any dash reaches the foreground zone (lowest part of the frame, inside a corridor
+    # around the previous anchor), chains may ONLY start there; distant parallel roads
+    # higher up are considered only when the foreground has no dash at all.
+    anchor_min_y_frac: float = 0.75           # foreground = dash bottom below 75 % of frame height
+    anchor_corridor_frac: float = 0.45        # half-width of the corridor, as a fraction of the width
+    chain_bottom_weight: float = 20.0         # score bonus for starting low in the frame
+    chain_anchor_weight: float = 10.0         # tie-breaker: penalty per frame-width from last anchor
+    # Never link a chain to a near-horizontal dash in the upper half of the ROI that sits
+    # clearly above the previous dash (a separate, distant road beyond a verge/asphalt band).
+    horizontal_deg: float = 55.0              # "near-horizontal" = more than this from vertical
+    max_link_gap_frac: float = 0.07           # max vertical image gap (fraction of height) to such a dash
+    # One large foreground dash alone (tight turns): fit it and extrapolate a little.
+    single_dash_min_length_m: float = 0.03
+    single_dash_min_area_px: int = 300        # ... and big in the image (truly in the foreground)
+    single_dash_extrapolate_m: float = 0.12
 
     # --- Loss handling --------------------------------------------------------
     hold_frames: int = 8                  # hold the last dash curve this many frames ...
