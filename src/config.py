@@ -36,31 +36,62 @@ class CameraConfig:
 
 @dataclass
 class VisionConfig:
-    # Bird's-eye-view (BEV) region on the ground, in the car frame.
+    # --- Region of interest -------------------------------------------------
+    # Image rows above this fraction of the frame height are ignored entirely
+    # (horizon, wall, distant parallel lanes): only the mat in front of the car.
+    roi_top_frac: float = 0.55
+    # Bird's-eye-view (BEV) window on the ground, in the car frame.
     bev_forward_min_m: float = 0.10
     bev_forward_max_m: float = 0.80
     bev_lateral_max_m: float = 0.60
     bev_resolution_m: float = 0.005       # metres per BEV pixel
-    row_step: int = 2                     # analyse every n-th BEV row
+    row_step: int = 2                     # analyse every n-th BEV row (edge fallback)
 
     lane_width_m: float = 0.30            # drivable asphalt width (edge to edge)
     min_width_ratio: float = 0.55         # plausible measured width / lane width
     max_width_ratio: float = 1.60
 
-    # "Road" = dark (V below an adaptive Otsu threshold) and unsaturated.
-    max_saturation: int = 90              # HSV S above this is never road (red curbs, grass)
+    # --- Road mask: dark (V below an adaptive Otsu threshold) and unsaturated -
+    max_saturation: int = 90              # S above this is never road (red curbs, grass, beige wall)
     min_otsu_contrast: float = 35.0       # below this the V-histogram is not bimodal
     otsu_offset: float = 0.0              # bias added to the Otsu threshold
-    close_kernel_m: float = 0.05          # bridges the dashed centre line
+    close_kernel_m: float = 0.05          # bridges the dashed centre line inside the road
+    # Extra dilation of the closed road mask before looking for dashes.  0 = a dash
+    # must be *enclosed* by asphalt left and right (rejects curbs and edge lines).
+    road_zone_dilate_m: float = 0.0
 
+    # --- White centre dashes (inside the road zone only) ---------------------
+    white_min_delta: float = 40.0         # V must exceed the asphalt median by at least this
+    white_rel_delta: float = 0.30         # ... or by this fraction of (255 - asphalt median)
+    white_max_saturation: int = 80        # dashes are unsaturated (yellow/green/red rejected)
+    dash_merge_m: float = 0.035           # blobs closer than this merge -> checkered squares fuse into one wide blob
+    dash_min_area_m2: float = 0.00008     # ~ 1 x 0.8 cm
+    dash_max_area_m2: float = 0.0060
+    dash_max_width_m: float = 0.10        # wider blobs = checkered start line / crosswalk
+    dash_max_length_m: float = 0.32       # longer blobs = continuous edge / curb lines
+
+    # --- Bottom-up dash-chain tracker ----------------------------------------
+    chain_start_max_forward_m: float = 0.40   # first dash must be close to the car
+    chain_start_window_m: float = 0.22        # ... and within this of the previous anchor
+    chain_max_gap_m: float = 0.22             # max forward gap between consecutive dashes
+    chain_window_m: float = 0.035             # lateral search window for the next dash ...
+    chain_window_per_m: float = 0.35          # ... widened by this much per metre of gap
+    chain_min_dashes: int = 2
+    edge_fallback: bool = True                # use road-edge centres when no dash chain is found
+
+    # --- Curve fit + temporal smoothing --------------------------------------
+    ridge_curvature: float = 0.02         # damping of the quadratic term, divided by n_dashes^2
+    ridge_slope: float = 0.0005           # light damping of the heading term
+    max_curvature: float = 6.0            # 1/m clamp (the car cannot turn tighter anyway)
     lookahead_m: float = 0.35             # CTE and curvature are evaluated here
     heading_at_m: float = 0.15            # heading error is measured near the car
-    min_valid_rows: int = 8               # fewer usable rows -> low confidence
+    min_valid_rows: int = 8               # fewer usable rows -> low confidence (edge fallback)
     max_start_forward_m: float = 0.30     # a real lane starts right in front of the car
     min_forward_span_m: float = 0.12      # ... and continues for at least this far
     max_near_offset_m: float = 0.20       # ... roughly under the car (else: not our lane)
     max_fit_residual_m: float = 0.06      # centre points must form a smooth curve
-    smoothing: float = 0.65               # EMA weight of the newest estimate (1 = none)
+    smoothing: float = 0.65               # EMA weight of the newest fit (1 = none)
+    max_jump_m: float = 0.04              # max frame-to-frame change of the look-ahead offset
     min_confidence: float = 0.15
 
 
@@ -74,7 +105,7 @@ class ControllerConfig:
     heading_gain: float = 0.3
     curvature_ff: float = 0.0            # feed-forward steering per (1/m) of curvature (+ = right)
     integral_limit: float = 0.5
-    max_wheel_rate: float = 900.0        # max |d wheel / dt| in %/s (smoothness)
+    max_wheel_rate: float = 450.0        # max |d wheel / dt| in %/s (<= 18 %/frame at 25 FPS)
 
     # Dynamic speed (percent).
     max_speed: float = 85.0
