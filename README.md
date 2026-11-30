@@ -99,6 +99,5 @@ python src/main.py --input recordings/sample_fpv.mp4 --show-overlay
 ---
 
 ## Team
-- **[shlomi]** — [master / GitHub link]
-- **[maxim]** — [his name is Jeff  / GitHub link]
+Ghost Crew
 
