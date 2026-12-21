@@ -4,7 +4,7 @@
   once (``CameraModel.pixel_ground_maps``); each frame only rotates/translates
   those points by the car pose and samples the track texture with
   ``cv2.remap`` (~2-3 ms for 640x360 on a laptop CPU, no GPU needed).
-* Physics: kinematic bicycle model with steering transport delay, a
+* Physics: kinematic bicycle model (state = middle of the rear axle, camera ahead of it) with steering transport delay, a
   first-order steering servo and first-order throttle response.
 * Race logic: lap counter (progress along the centre line), clean-lap
   bookkeeping, off-track violation detector and a 60 s countdown.
@@ -52,6 +52,8 @@ class RaceStats:
     offtrack_events: int = 0
     offtrack: bool = False
     lateral_m: float = 0.0
+    clearance_m: float = 1e9        # car body to the nearest border line, < 0 = a part is over it
+    min_clearance_m: float = 1e9
     progress_m: float = 0.0
     abs_lateral_sum: float = 0.0
     samples: int = 0
@@ -88,6 +90,8 @@ class FPVSimulator:
         else:
             self._noise = []
         self._minimap_base = self._make_minimap_base()
+        self._clearance = track.clearance_map()
+        self._outline = self.cfg.vehicle.outline()
         self.brightness = 1.0
         self.reset()
 
@@ -142,7 +146,9 @@ class FPVSimulator:
         while self._cmd_queue and self._cmd_queue[0][0] <= self.time - sc.steer_latency_s:
             self._applied_wheel = self._cmd_queue.popleft()[1]
         max_steer = math.radians(sc.max_steer_deg)
-        target_steer = -(self._applied_wheel - 50.0) / 50.0 * max_steer   # wheel > 50 -> right
+        target_steer = -(self._applied_wheel + sc.steer_trim - 50.0) / 50.0 * max_steer   # wheel > 50 -> right
+        if target_steer > 0.0:
+            target_steer *= sc.left_lock_share
         target_v = self.speed / 100.0 * sc.max_speed_mps
         st = self.state
         n_sub = 2
@@ -169,6 +175,8 @@ class FPVSimulator:
         new_idx = int(cand[int(np.argmin(d))])
         lateral = float(np.dot(p - tr.center[new_idx], tr.normal[new_idx]))
         st = self.stats
+        st.clearance_m = self._body_clearance()
+        st.min_clearance_m = min(st.min_clearance_m, st.clearance_m)
         if not first:
             di = (new_idx - self._idx + n // 2) % n - n // 2
             st.progress_m += di * tr.ds
@@ -191,12 +199,21 @@ class FPVSimulator:
             self._lap_start = self.time
             self._lap_offtrack = 1 if st.offtrack else 0
 
+    def _body_clearance(self) -> float:
+        st, tr = self.state, self.track
+        c, s = math.cos(st.yaw), math.sin(st.yaw)
+        fwd, right = self._outline.T
+        px = tr.world_to_px(np.stack([st.x + fwd * c + right * s, st.y + fwd * s - right * c], 1)).astype(int)
+        h, w = self._clearance.shape
+        return float(self._clearance[np.clip(px[:, 1], 0, h - 1), np.clip(px[:, 0], 0, w - 1)].min())
+
     # -------------------------------------------------------------- rendering
     def render(self) -> np.ndarray:
         st, tr = self.state, self.track
         c, s = math.cos(st.yaw), math.sin(st.yaw)
-        X = st.x + self._fwd * c - self._left * s
-        Y = st.y + self._fwd * s + self._left * c
+        fwd = self._fwd + self.cfg.vehicle.axle_to_camera_m
+        X = st.x + fwd * c - self._left * s
+        Y = st.y + fwd * s + self._left * c
         mapx = X * tr.ppm
         mapy = (tr.size[1] - Y) * tr.ppm
         img = cv2.remap(tr.texture, mapx, mapy, cv2.INTER_LINEAR,

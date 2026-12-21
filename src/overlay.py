@@ -23,7 +23,7 @@ def _put_text(img, text, org, scale, color, thickness):
 
 def render_overlay(frame: np.ndarray, estimate: Optional[LaneEstimate], wheel: float, speed: float,
                    cfg: Optional[OverlayConfig] = None, extra_lines: Sequence[str] = (),
-                   minimap: Optional[np.ndarray] = None) -> np.ndarray:
+                   minimap: Optional[np.ndarray] = None, banner: str = "") -> np.ndarray:
     cfg = cfg or OverlayConfig()
     out = frame.copy()
     h, w = out.shape[:2]
@@ -46,6 +46,10 @@ def render_overlay(frame: np.ndarray, estimate: Optional[LaneEstimate], wheel: f
     _put_text(out, f"Speed: {speed:.0f}%", (x0, y0 + lh), fs, cfg.text_color_bgr, th)
     for i, line in enumerate(extra_lines):
         _put_text(out, line, (x0, y0 + (i + 2) * lh), fs * 0.7, cfg.text_color_bgr, max(1, th - 1))
+
+    if banner:                       # large, red, top right
+        tw = cv2.getTextSize(banner, cv2.FONT_HERSHEY_SIMPLEX, fs * 1.2, th + 1)[0][0]
+        _put_text(out, banner, (w - tw - x0, y0), fs * 1.2, (0, 0, 255), th + 1)
 
     # small steering gauge at the bottom centre: 0 % left ... 100 % right
     gw, gy = int(200 * s), h - int(18 * s)

@@ -13,6 +13,7 @@ protocol of ``starter/beginner_car_control.py``.
 
 from __future__ import annotations
 
+import math
 import socket
 import threading
 import time
@@ -22,7 +23,8 @@ from typing import Optional, Tuple, Union
 import cv2
 import numpy as np
 
-from src.config import CarConfig, Config, ControllerConfig
+from src.config import CarConfig, Config, ControllerConfig, PlannerConfig, VehicleConfig
+from src.planner import PathPlanner
 from src.vision import LaneEstimate
 
 STOP_WHEEL, STOP_SPEED = 50.0, 0.0
@@ -62,37 +64,150 @@ class PID:
 
 
 class AutonomousController:
-    def __init__(self, cfg: Optional[ControllerConfig] = None):
+    """Two ways to steer: estimates with ground points (white mat) go to the ``PathPlanner``, which
+    knows the car's size; all others (asphalt) are steered by the PID with corner feed-forward."""
+
+    def __init__(self, cfg: Optional[ControllerConfig] = None, vehicle: Optional[VehicleConfig] = None,
+                 planner: Optional[PlannerConfig] = None):
         self.cfg = cfg or ControllerConfig()
+        self.planner = PathPlanner(planner or PlannerConfig(), vehicle or VehicleConfig())
         c = self.cfg
         self.pid = PID(c.kp, c.ki, c.kd, out_limit=1.0, integral_limit=c.integral_limit)
-        self.wheel, self.speed = STOP_WHEEL, STOP_SPEED
-        self.lost_time = 0.0
+        self.reset()
 
     def reset(self) -> None:
         self.pid.reset()
+        self.planner.reset()
+        self.push = 0.0              # extra throttle against tyre scrub (white mat)
         self.wheel, self.speed = STOP_WHEEL, STOP_SPEED
         self.lost_time = 0.0
+        self.turn_side = 0           # sharp turn under way: -1 left, +1 right, 0 none
+        self.turn_age = 0.0          # time since that was last true
+        self.blind_time = 0.0        # time spent in the present blind turn
+        self.seen_time = 0.0         # time the dashes have been in view without a gap
+        self.gave_up = False         # stopped; only seeing the dashes again releases it
+        self.lock_time = 0.0         # time the wheels have been near full lock
+        self.pace = 0.0              # recent speed command without scrub boost (how fast the car may be)
+
+    def bend_weight(self, est: LaneEstimate) -> float:
+        """0 on straights and gentle curves .. 1 for a real corner ahead."""
+        c = self.cfg
+        return clamp((abs(est.bend) - c.bend_start_rad) / max(c.bend_full_rad - c.bend_start_rad, 1e-6), 0.0, 1.0)
 
     def steering(self, est: LaneEstimate, dt: float) -> float:
-        """Normalised steering command in [-1, 1] (+ = right)."""
+        """Normalised steering command in [-1, 1] (+ = right, 1 = full lock)."""
         c = self.cfg
         error = est.cte + c.heading_gain * est.heading
-        return self.pid.update(error, dt, feedforward=c.curvature_ff * est.curvature)
+        error *= 1.0 + c.kp_far * error * error              # gentle near the line, firm away from it
+        # share of the full lock needed to round the bend with an arc that starts right here;
+        # builds up shortly before the last possible moment, so the car does not cut the corner
+        share = clamp((self.pace - c.corner_speed) / max(c.lead_speed - c.corner_speed, 1e-6), 0.0, 1.0)
+        half = max(abs(math.tan(0.5 * est.bend)), 1e-3)
+        distance = half / max(abs(est.bend_curvature), 1e-3)  # to the bend (see LaneEstimate)
+        half = max(half, math.tan(0.5 * c.min_corner_rad * self.bend_weight(est)))
+        need = math.copysign(half / max(distance - share * c.turn_in_lead_m, 0.05), est.bend_curvature)
+        need /= c.full_lock_curvature
+        build = clamp((abs(need) - c.turn_in_start) / max(c.turn_in_full - c.turn_in_start, 1e-6), 0.0, 1.0)
+        corner = c.corner_gain * self.bend_weight(est) * math.copysign(build, need)
+        return self.pid.update(error, dt, feedforward=corner)
 
-    def target_speed(self, steer: float, curvature: float) -> float:
+    def target_speed(self, steer: float, est: LaneEstimate) -> float:
+        """Slow down for the worst of: the bend in view, the steering demand, the angle to the line."""
         c = self.cfg
-        f_steer = 1.0 - c.steer_slowdown * min(1.0, abs(steer))
-        f_curv = 1.0 - c.curvature_slowdown * min(1.0, abs(curvature) / max(c.curvature_ref, 1e-6))
-        return clamp(c.min_speed + (c.max_speed - c.min_speed) * f_steer * f_curv, 0.0, 100.0)
+        top = min(c.max_speed, c.speed_cap)
+        low = min(c.corner_speed, top)
+        demand = clamp((abs(steer) - c.slow_steer_start) / max(c.slow_steer_full - c.slow_steer_start, 1e-6), 0.0, 1.0)
+        angle = clamp((abs(est.heading) - c.slow_heading_start)
+                      / max(c.slow_heading_full - c.slow_heading_start, 1e-6), 0.0, 1.0)
+        return top - (top - low) * max(self.bend_weight(est), demand, angle)
+
+    def _note_turn(self, est: LaneEstimate, dt: float) -> None:
+        """Remember a sharp turn while the dashes are in view (uses the wheel of this frame)."""
+        c = self.cfg
+        self.gave_up = False
+        self.seen_time += dt
+        if self.seen_time >= c.relock_s:
+            self.blind_time = 0.0
+        side = 0
+        if abs(self.wheel - 50.0) > c.blind_wheel:
+            side = 1 if self.wheel > 50.0 else -1
+        elif len(est.polyline):                               # line about to leave the frame sideways
+            x = est.polyline[:, 0] / float(est.image_size[0])
+            side = 1 if x.min() > 1.0 - c.blind_edge_frac else -1 if x.max() < c.blind_edge_frac else 0
+        self.turn_age += dt
+        if side:
+            self.turn_side, self.turn_age = side, 0.0
+        elif self.turn_age > c.blind_memory_s:
+            self.turn_side = 0
+
+    def _blind_turn(self, est: LaneEstimate, dt: float) -> Optional[Tuple[float, float]]:
+        """(wheel, speed) while no dash is seen, or None if the normal hold applies."""
+        c = self.cfg
+        self.seen_time = 0.0
+        if est.mat_share is not None and est.mat_share < c.min_mat_share:
+            self.gave_up = True                               # left the mat
+        elif self.turn_side:
+            self.blind_time += dt
+            self.gave_up = self.gave_up or self.blind_time > c.blind_turn_s
+        if self.gave_up:
+            return self.wheel, 0.0
+        return (50.0 + 50.0 * self.turn_side, c.corner_speed) if self.turn_side else None
+
+    def _planned(self, est: LaneEstimate, dt: float) -> Tuple[float, float]:
+        """(wheel, speed) on the white mat, from the local map and the car's real outline."""
+        c, p = self.cfg, self.planner
+        p.map.update(est.dashes_m, est.borders_m, p.in_effect(), dt, chained=est.source == "dashes",
+                     edges=est.edges_m)
+        seen = p.map.seen
+        share = 1.0 if est.mat_share is None else est.mat_share
+        if seen:
+            self.seen_time += dt
+            self.gave_up = False
+            if self.seen_time >= c.relock_s:
+                self.blind_time = 0.0
+        else:                                                 # go on along the remembered line
+            self.seen_time = 0.0
+            self.blind_time += dt
+            self.gave_up = self.gave_up or self.blind_time > c.blind_turn_s or share < c.edge_mat_share
+        plan = p.plan()
+        if plan is not None and plan.edge_m < p.c.stop_gap_m:   # full lock or not, it would drop off
+            self.gave_up = True
+        if self.gave_up or plan is None:
+            self.push = 0.0
+            return self.wheel, 0.0
+        top = min(c.max_speed, c.speed_cap)
+        low = min(c.corner_speed, top)
+        need = max(plan.demand, abs(plan.steer))
+        need = clamp((need - c.slow_steer_start) / max(c.slow_steer_full - c.slow_steer_start, 1e-6), 0.0, 1.0)
+        speed = top - (top - low) * need
+        # scrub: push while the car crawls, let go at once when it gets going
+        v = p.map.v
+        if seen and v < c.crawl_mps:
+            self.push += c.push_rise * dt
+        elif not seen or v > c.crawl_mps:
+            self.push = min(self.push, (c.scrub_speed - low) * clamp((c.brisk_mps - v) / (c.brisk_mps - c.crawl_mps), 0.0, 1.0))
+        self.push = clamp(self.push, 0.0, max(c.scrub_speed - speed, 0.0))
+        if plan.clearance_m < c.caution_clearance_m:
+            speed = min(speed, c.caution_speed)
+        if not seen:
+            speed = min(speed, low)
+        elif est.confidence < 0.5:
+            speed = min(speed, c.low_confidence_speed)
+        return 50.0 + 50.0 * plan.steer, speed + self.push
 
     def update(self, est: LaneEstimate, dt: float) -> Tuple[float, float]:
         c = self.cfg
-        if est.valid:
+        if len(est.dashes_m) or len(self.planner.map.path):
+            return self._send(*self._planned(est, dt), dt)
+        seen = est.valid and est.source != "hold"
+        blind = None if seen else self._blind_turn(est, dt)
+        if blind is not None:
+            target_wheel, speed = blind
+        elif est.valid:
             self.lost_time = 0.0
             u = self.steering(est, dt)
             target_wheel = 50.0 + 50.0 * u
-            speed = self.target_speed(u, est.curvature)
+            speed = self.target_speed(u, est)
             if est.confidence < 0.5:
                 speed = min(speed, c.low_confidence_speed)
         else:
@@ -100,10 +215,33 @@ class AutonomousController:
             self.lost_time += dt
             target_wheel = self.wheel
             speed = c.low_confidence_speed if self.lost_time < c.lost_timeout_s else 0.0
-        max_dw = c.max_wheel_rate * max(dt, 1e-3)
-        self.wheel = clamp(clamp(target_wheel, self.wheel - max_dw, self.wheel + max_dw), 0.0, 100.0)
-        self.speed = clamp(speed, 0.0, 100.0)
+        self._limit_wheel(target_wheel, dt)
+        self.pace += (speed - self.pace) * min(1.0, dt / c.lead_memory_s)
+        self.lock_time = self.lock_time + dt if abs(self.wheel - 50.0) >= c.scrub_wheel else 0.0
+        if speed > 0.0 and self.lock_time > c.scrub_delay_s:
+            speed = max(speed, c.scrub_speed)
+        self._limit_speed(speed, dt)
+        if seen:
+            self._note_turn(est, dt)
         return self.wheel, self.speed
+
+    def _send(self, wheel: float, speed: float, dt: float) -> Tuple[float, float]:
+        self._limit_wheel(wheel, dt)
+        self._limit_speed(speed, dt)
+        self.planner.note_command((self.wheel - 50.0) / 50.0, dt)
+        return self.wheel, self.speed
+
+    def _limit_wheel(self, target: float, dt: float) -> None:
+        max_dw = self.cfg.max_wheel_rate * max(dt, 1e-3)
+        self.wheel = clamp(clamp(target, self.wheel - max_dw, self.wheel + max_dw), 0.0, 100.0)
+
+    def _limit_speed(self, speed: float, dt: float) -> None:
+        c = self.cfg
+        if self.speed > 0.0:                                  # (a standing car starts at once)
+            speed = min(speed, self.speed + c.max_speed_rise * max(dt, 1e-3))
+        if speed > 0.0:                                       # roll or stop, nothing in between
+            speed = max(speed, c.min_rolling_speed)
+        self.speed = clamp(speed, 0.0, min(c.speed_cap, 100.0))
 
 
 # =============================================================================
@@ -194,7 +332,10 @@ class CarProtocol:
 
     def wheel_to_byte(self, wheel: float) -> int:
         c = self.cfg
-        u = (clamp(wheel, 0.0, 100.0) - 50.0) / 50.0          # -1 left .. +1 right
+        wheel = clamp(wheel, 0.0, 100.0)
+        neutral = 50.0 + clamp(c.steer_trim, -25.0, 25.0)     # wheel 50 goes here, the ends stay put
+        wheel = wheel * neutral / 50.0 if wheel < 50.0 else 100.0 - (100.0 - wheel) * (100.0 - neutral) / 50.0
+        u = (wheel - 50.0) / 50.0                             # -1 left .. +1 right
         if c.steering_invert:
             u = -u
         span = (c.steering_max - c.steering_center) if u >= 0 else (c.steering_center - c.steering_min)
@@ -208,11 +349,20 @@ class CarProtocol:
         delta_min = c.throttle_min_moving - c.throttle_stop
         delta_max = c.throttle_max - c.throttle_stop
         delta = delta_min + s * (delta_max - delta_min)
+        delta = min(delta, max(c.throttle_cap - c.throttle_stop, 0))   # last line of defence
         if c.throttle_invert:
             delta = -delta
         return int(round(c.throttle_stop + delta))
 
+    def throttle_cap_as_speed(self) -> float:
+        """``throttle_cap`` as a 0-100 speed, so HUD and CSV show what is really sent."""
+        c = self.cfg
+        return clamp(100.0 * (c.throttle_cap - c.throttle_min_moving)
+                     / max(c.throttle_max - c.throttle_min_moving, 1), 1.0, 100.0)  # 0 would mean "stopped"
+
     def command_packet(self, wheel: float, speed: float) -> bytearray:
+        if speed <= 0.0 and wheel == STOP_WHEEL:              # the starter's plain stop packet, no trim
+            return self.build_packet(self.cfg.steering_center, self.cfg.throttle_stop)
         return self.build_packet(self.wheel_to_byte(wheel), self.speed_to_byte(speed))
 
 
@@ -223,13 +373,19 @@ class RealCarInterface(BaseCarInterface):
     ``heartbeat_hz`` (20 Hz, as in the starter) so the car never times out
     while the vision loop is busy.  A second thread keeps only the newest
     camera frame, so we never act on stale video.
+
+    Watchdog: if ``send`` is not called for ``command_timeout_s`` (main loop
+    frozen or lagging), the heartbeat switches to stop + centre until the next
+    ``send``.  With ``dry_run=True`` no UDP packet is ever sent.
     """
 
     def __init__(self, cfg: Optional[CarConfig] = None,
                  video_source: Optional[Union[str, int]] = None,
                  sock: Optional[socket.socket] = None,
-                 capture_factory=cv2.VideoCapture):
+                 capture_factory=cv2.VideoCapture, dry_run: bool = False):
         self.cfg = cfg or CarConfig()
+        self.dry_run = dry_run
+        self._is_rtsp = video_source is None
         self.protocol = CarProtocol(self.cfg)
         self.video_source = self.cfg.rtsp_url if video_source is None else video_source
         self._sock = sock
@@ -238,6 +394,8 @@ class RealCarInterface(BaseCarInterface):
         self.cap = None
         self._lock = threading.Lock()
         self._wheel, self._speed = STOP_WHEEL, STOP_SPEED
+        self._command_time = 0.0
+        self.watchdog_stops = 0             # times the watchdog had to stop a moving car
         self._frame: Optional[np.ndarray] = None
         self._frame_id = 0
         self._read_id = 0
@@ -248,7 +406,7 @@ class RealCarInterface(BaseCarInterface):
 
     # -- network ----------------------------------------------------------
     def _send_raw(self, wheel: float, speed: float) -> None:
-        if self._sock is None:
+        if self.dry_run or self._sock is None:
             return
         try:
             self._sock.sendto(self.protocol.command_packet(wheel, speed),
@@ -257,7 +415,7 @@ class RealCarInterface(BaseCarInterface):
             pass  # UDP is fire-and-forget; the heartbeat will retry
 
     def connect(self) -> None:
-        if self._sock is None:
+        if self._sock is None and not self.dry_run:
             self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.cap = self._capture_factory(self.video_source)
         try:
@@ -270,7 +428,11 @@ class RealCarInterface(BaseCarInterface):
                 f"Could not open the video stream {self.video_source!r}. Is this computer on the "
                 f"car's WiFi? Try the URL in VLC (Media > Open Network Stream).")
         fps = float(self.cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        self.fps = fps if 1.0 < fps < 121.0 else self.cfg.fallback_fps
+        if self._is_rtsp:
+            self.fps = self.cfg.stream_fps
+        else:
+            self.fps = fps if 1.0 < fps < 121.0 else self.cfg.fallback_fps
+        self._command_time = time.monotonic()
         self._running = True
         self._threads = [threading.Thread(target=self._heartbeat_loop, daemon=True),
                          threading.Thread(target=self._capture_loop, daemon=True)]
@@ -281,6 +443,10 @@ class RealCarInterface(BaseCarInterface):
         period = 1.0 / max(self.cfg.heartbeat_hz, 1.0)
         while self._running:
             with self._lock:
+                if time.monotonic() - self._command_time > self.cfg.command_timeout_s:
+                    if self._speed > 0.0:
+                        self.watchdog_stops += 1
+                    self._wheel, self._speed = STOP_WHEEL, STOP_SPEED
                 w, s = self._wheel, self._speed
             self._send_raw(w, s)
             time.sleep(period)
@@ -311,12 +477,16 @@ class RealCarInterface(BaseCarInterface):
         with self._lock:
             self._wheel = clamp(wheel, 0.0, 100.0)
             self._speed = clamp(speed, 0.0, 100.0)
-        self._send_raw(self._wheel, self._speed)
+            self._command_time = time.monotonic()
+            w, s = self._wheel, self._speed
+        self._send_raw(w, s)
 
     def stop(self) -> None:
         """Send stop + centre repeatedly (UDP may drop packets), like the starter."""
         with self._lock:
             self._wheel, self._speed = STOP_WHEEL, STOP_SPEED
+        if self.dry_run:
+            return
         for _ in range(self.cfg.stop_repeats):
             self._send_raw(STOP_WHEEL, STOP_SPEED)
             time.sleep(0.05)

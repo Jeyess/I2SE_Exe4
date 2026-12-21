@@ -80,6 +80,7 @@ class Track:
     ds: float
     texture: np.ndarray             # BGR mat image
     ppm: int                        # texture pixels per metre
+    borders: Optional[Tuple[np.ndarray, np.ndarray]] = None   # (outer, inner) polygons; None = parallel to the line
 
     def __post_init__(self):
         nxt = np.roll(self.center, -1, axis=0)
@@ -91,6 +92,18 @@ class Track:
         heading = np.unwrap(np.arctan2(self.tangent[:, 1], self.tangent[:, 0]))
         dh = np.gradient(heading)
         self.curvature = dh / self.ds  # + = left turn
+
+    def clearance_map(self) -> np.ndarray:
+        """Distance (m) to the nearest border line for every texture pixel, negative outside the lane."""
+        half = 0.5 * self.lane_width * self.normal
+        rings = sorted((self.world_to_px(b).round().astype(np.int32)
+                        for b in self.borders or (self.center + half, self.center - half)),
+                       key=lambda r: -abs(cv2.contourArea(r)))
+        road = np.zeros((int(round(self.size[1] * self.ppm)), int(round(self.size[0] * self.ppm))), np.uint8)
+        cv2.fillPoly(road, [rings[0]], 1)
+        cv2.fillPoly(road, [rings[1]], 0)
+        return (cv2.distanceTransform(road, cv2.DIST_L2, 5)
+                - cv2.distanceTransform(1 - road, cv2.DIST_L2, 5)) / self.ppm
 
     @property
     def min_radius(self) -> float:

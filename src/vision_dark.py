@@ -1,0 +1,281 @@
+"""Black dashed centre line on a white mat with solid black borders.
+
+Same output and same fit / hold / clipping code as ``src.vision.LaneDetector``; only the
+parts that depend on the track's look are replaced:
+
+1. Mat mask: bright and unsaturated, relative to the mat brightness in this frame.  The
+   concrete floor is darker, the pink mat, wood and skin are more colourful.
+2. Ink mask: much darker than the mat.  An ink blob is a dash only if it is short on the
+   ground and has white mat on its left AND right side, which drops solid borders, shoes,
+   bottles, chair legs and the mat's outer edge.
+3. Chain of dash centres with plausible spacing and direction change.  The dashes are
+   nearly square, so their own orientation says little; the links define the direction.
+   The line is a smooth curve through these centres.
+4. Temporal gate: a chain that does not continue the recent line is ignored until it has
+   persisted for ``gate_confirm_frames`` frames.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import fields, replace
+from typing import Dict, List, Optional, Set, Tuple
+
+import cv2
+import numpy as np
+
+from src.camera import CameraModel
+from src.config import CameraConfig, VisionConfig
+from src.vision import LaneDetector, _Dash, _unit
+
+
+class DarkDashDetector(LaneDetector):
+    def __init__(self, vision_cfg: Optional[VisionConfig] = None,
+                 camera_cfg: Optional[CameraConfig] = None):
+        cfg, cam = vision_cfg or VisionConfig(), camera_cfg or CameraConfig()
+        self.d = d = cfg.dark
+        shared = {f.name for f in fields(VisionConfig)} & {f.name for f in fields(d)}
+        super().__init__(replace(cfg, line_color="white", **{k: getattr(d, k) for k in shared}),
+                         replace(cam, height_m=d.camera_height_m, pitch_deg=d.camera_pitch_deg))
+        self.lens = CameraModel(replace(d.lens, width=self.cam.w, height=self.cam.h))
+        rows = np.arange(self.y0, self.cam.h) + 0.5
+        f, _, valid = self.lens.pixel_to_ground(np.full(len(rows), self.cam.cx), rows)
+        self._row_m = np.where(valid, f, np.inf)
+        self._chain: List[_Dash] = []
+        self._hidden: Set[int] = set()
+        self._pending = 0            # consecutive frames with a chain outside the gate
+
+    def detect(self, frame):
+        self.last_mask = self.last_white = None
+        self.last_dashes = []
+        try:
+            est = self._detect(frame)
+            borders, edges = self._borders()
+        except Exception:  # never let one corrupt frame crash a live race
+            est, borders, edges = self._fallback(), np.zeros((0, 2)), np.zeros((0, 2))
+        if frame is None:
+            return est
+        near = None if self.last_mask is None else self.last_mask[-self.cam.h // 5:]
+        # the chain; without one, single dashes still tell the planner where it is
+        use = self._chain if est.source == "dashes" else \
+            sorted((q for q in self.last_dashes if id(q) not in self._hidden), key=lambda q: float(np.hypot(*q.center)))
+        seen = np.zeros((0, 2))
+        if len(use):
+            f, lat = np.array([q.center for q in use]).T
+            seen = self._real_ground(*self.cam.project_ground(f, -lat))
+        return replace(est, mat_share=0.0 if near is None else float(near.mean()), dashes_m=seen,
+                       borders_m=borders, edges_m=edges)
+
+    def _real_ground(self, u, v) -> np.ndarray:
+        """Pixels -> (forward, right) on the mat in real metres, with the calibrated lens."""
+        f, left, valid = self.lens.pixel_to_ground(np.asarray(u, float), np.asarray(v, float))
+        return np.stack([f, -left], 1)[valid]
+
+    def _borders(self) -> Tuple[np.ndarray, np.ndarray]:
+        """(borders, edges): where the free white mat ends in each direction, at a border line, the
+        mat's edge or an object, and where the mat itself ends (no white again behind it).
+
+        Every image column is one direction from the camera, so the first pixel from the bottom
+        that is neither white mat nor part of a dash is the nearest obstacle there."""
+        d = self.d
+        if self.last_mask is None or self.last_white is None or not self.last_mask.any():
+            return np.zeros((0, 2)), np.zeros((0, 2))
+        cols = np.arange(d.border_step_px // 2, self.last_mask.shape[1], d.border_step_px)
+        blocked = ~self.last_mask
+        for q in self.last_dashes:                                   # dashes may be driven over
+            half = max(8, int(1.2 * (q.y_bottom - q.y_top + 1)))
+            x = int(self.cam.cx + self.cam.fx * q.center[1] / max(q.center[0], 0.05))
+            blocked[max(0, q.y_top - self.y0 - 2):q.y_bottom - self.y0 + 3, max(0, x - half):x + half] = False
+        up = blocked[::-1, cols]
+        up = up[:-1] & up[1:]                                        # (single dark pixels are noise)
+        row = up.argmax(0)
+        hit = up[row, np.arange(len(cols))]
+        y, x = blocked.shape[0] - 1 - row[hit], cols[hit]
+        edges = self._mat_edges(blocked, cols)
+        points = self._real_ground(x + 0.5, y + self.y0 + 0.5)
+        if len(points) > 1:                                          # a lone speck is no border
+            step = np.concatenate([[np.inf], np.hypot(*np.diff(points, axis=0).T), [np.inf]])
+            points = points[np.minimum(step[:-1], step[1:]) < d.border_link_m]
+        if self._last_dash_curve is not None and len(points):        # a missed dash is no border
+            f, lat = self._last_dash_curve.T
+            line = self._real_ground(*self.cam.project_ground(f, -lat))
+            gap = np.hypot(points[:, None, 0] - line[None, :, 0], points[:, None, 1] - line[None, :, 1])
+            points = points[gap.min(1) > d.border_min_offset_m]
+        return points, edges
+
+    def _mat_edges(self, blocked: np.ndarray, cols: np.ndarray) -> np.ndarray:
+        """First place per column where the mat stays away for longer, and in all directions
+        wider, than a border line (which may also be seen lengthwise)."""
+        far = self._row_m[::-1]                                      # ground distance of each row
+        half = cv2.distanceTransform(blocked.astype(np.uint8), cv2.DIST_L2, 3)[::-1, cols]
+        wide = half * np.minimum(far, 9.0)[:, None] / self.lens.fx > self.d.edge_half_width_m
+        up = blocked[::-1, cols] & (far < self.d.edge_range_m)[:, None]
+        out = []
+        for i, x in enumerate(cols):
+            b = np.flatnonzero(np.diff(np.concatenate([[0], up[:, i], [0]])))
+            for start, stop in zip(b[::2], b[1::2]):
+                if far[min(stop, len(far) - 1)] - far[start] > self.d.edge_min_width_m and wide[start:stop, i].any():
+                    out.append((x, len(far) - 1 - start))
+                    break
+        if not out:
+            return np.zeros((0, 2))
+        x, y = np.array(out).T
+        points = self._real_ground(x + 0.5, y + self.y0 + 0.5)
+        if len(points) < 2:
+            return np.zeros((0, 2))
+        step = np.concatenate([[np.inf], np.hypot(*np.diff(points, axis=0).T), [np.inf]])
+        return points[np.minimum(step[:-1], step[1:]) < self.d.border_link_m]
+
+    def _dash_confidence(self, n_dashes: int) -> float:
+        return min(1.0, self.d.confidence_per_dash * n_dashes)
+
+    # ------------------------------------------------------------------ masks
+    def _segment(self, roi_bgr: np.ndarray):
+        """(mat, ink) masks of the ROI; None for blank frames or when there is no mat."""
+        d = self.d
+        v, s = self._v_s(cv2.GaussianBlur(roi_bgr, (3, 3), 0))
+        if float(v.std()) < 2.0:
+            return None
+        plain = s <= d.mat_max_saturation
+        half = v.shape[0] // 3                                 # reference: surface near the car
+        near = v[half:][(plain & (v >= d.mat_min_v))[half:]]
+        if near.size < d.mat_min_share * v[half:].size:
+            return np.zeros(v.shape, bool), np.zeros(v.shape, bool)
+        ref = float(np.median(near[::7]))
+        mat = plain & (v >= max(d.mat_min_v, d.mat_rel_v * ref)) & self.g_valid
+        ink = (v < d.ink_rel_v * ref) & self.g_valid
+        return mat, ink
+
+    def _find_dashes(self, ink: np.ndarray, mat: np.ndarray) -> List[_Dash]:
+        """Drops blobs too small or too thin for a dash at their distance (scraps of border
+        lines that glare has cut into pieces)."""
+        out = []
+        per_px = 1.0 / (self.cam.fx * self.cam.fy * self.cam.cam_h)      # ground area of a pixel / f^3
+        for q in super()._find_dashes(ink, mat):
+            cut = q.y_bottom >= self.cam.h - 2                           # partly below the image
+            area = q.area_px * per_px * q.center[0] ** 3
+            length = float(np.hypot(*(q.far_pt - q.near_pt)))
+            if cut or (area >= self.d.dash_min_area_m2 and area >= self.d.dash_min_width_m * length):
+                out.append(q)
+        self._hidden = self._behind_borders(out, ink) if out else set()
+        return out
+
+    def _behind_borders(self, dashes: List[_Dash], ink: np.ndarray) -> Set[int]:
+        """Dashes (their ids) seen across a border line.  They may continue a line round a corner,
+        but a line that starts there is another part of the track."""
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+        long = np.maximum(stats[:, cv2.CC_STAT_WIDTH], stats[:, cv2.CC_STAT_HEIGHT]) >= self.d.border_min_px
+        long[0] = False                                              # (label 0: everything but ink)
+        if not long.any():
+            return set()
+        line = long[labels]
+        first = np.where(line.any(0), line.shape[0] - 1 - line[::-1].argmax(0), -1) + self.y0
+        hidden = set()
+        for q in dashes:
+            half = max(4, (q.y_bottom - q.y_top) // 2)
+            x = int(self.cam.cx + self.cam.fx * q.center[1] / max(q.center[0], 0.05))
+            span = first[max(0, x - half):x + half + 1]
+            if len(span) and (span > q.y_bottom + 2).all():
+                hidden.add(id(q))
+        return hidden
+
+    # ------------------------------------------------------------------ curve
+    def _fit_curve(self, f, lat, w, n_groups, extend_m=0.0):
+        """Smooth curve through the dash centres.  (A quadratic cannot follow this mat's
+        tight 90 degree corners, and the centres are precise enough to need no regression.)"""
+        ctr = np.array([q.center for q in self._chain])
+        lead = _unit(ctr[0] - ctr[1]) * self.d.curve_lead_m          # a little towards the car
+        path = np.vstack([ctr[0] + lead, ctr])
+        for _ in range(2):                                           # Chaikin corner cutting
+            a, b = path[:-1], path[1:]
+            cut = np.stack([0.75 * a + 0.25 * b, 0.25 * a + 0.75 * b], 1).reshape(-1, 2)
+            path = np.vstack([path[:1], cut, path[-1:]])
+        arc = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(path, axis=0).T))])
+        at = np.linspace(0.0, arc[-1], 32)
+        curve = np.stack([np.interp(at, arc, path[:, 0]), np.interp(at, arc, path[:, 1])], 1)
+        resid = float(np.sqrt(np.mean([np.hypot(*(curve - q).T).min() ** 2 for q in ctr])))
+        # mean curvature from the start of the curve to the look-ahead point
+        dist = np.hypot(curve[:, 0], curve[:, 1])
+        il = int(np.argmax(dist >= self.cfg.lookahead_m)) if dist.max() >= self.cfg.lookahead_m else 31
+        il = max(il, 8)
+        t0, t1 = curve[1] - curve[0], curve[il] - curve[il - 1]
+        turn = math.atan2(t0[0] * t1[1] - t0[1] * t1[0], t0[0] * t1[0] + t0[1] * t1[1])
+        k = float(np.clip(turn / max(at[il], 0.05), -self.cfg.max_curvature, self.cfg.max_curvature))
+        return np.array([0.5 * k, 0.0, 0.0]), np.zeros(32), curve, resid   # (_estimate reads k from this)
+
+    # ------------------------------------------------------------------ chain
+    def _grow(self, first: _Dash, second: _Dash, dashes: List[_Dash],
+              off_track: Dict[int, float]) -> List[_Dash]:
+        d = self.d
+        cos_max = math.cos(math.radians(d.link_max_turn_deg))
+        chain = [first, second]
+        while True:
+            end = chain[-1].center
+            heading = _unit(end - chain[-2].center)
+            best, best_cost = None, None
+            for cand in dashes:
+                if any(cand is q for q in chain):
+                    continue
+                vec = cand.center - end
+                gap = math.hypot(vec[0], vec[1])
+                if not d.link_min_m <= gap <= d.link_max_m:
+                    continue
+                cos = (vec[0] * heading[0] + vec[1] * heading[1]) / gap
+                cost = (gap * (1.0 + d.link_turn_cost * (1.0 - cos))
+                        + d.link_track_cost * off_track[id(cand)])
+                if cos >= cos_max and (best is None or cost < best_cost):
+                    best, best_cost = cand, cost
+            if best is None:
+                return chain
+            chain.append(best)
+
+    def _track_distance(self, q: _Dash) -> float:
+        """Distance (m) of a dash from the last tracked curve."""
+        c = self._last_dash_curve
+        return float(np.hypot(c[:, 0] - q.center[0], c[:, 1] - q.center[1]).min())
+
+    def _best_chain(self, dashes: List[_Dash], anchor_x: float) -> Tuple[List[_Dash], bool]:
+        d = self.d
+        tracking = self._last_dash_curve is not None and self._dash_miss < self.cfg.hold_frames
+        gate = d.gate_m + d.gate_growth_m * self._dash_miss
+        order = sorted(dashes, key=lambda q: float(np.hypot(*q.center)))
+        off_track = {id(q): min(self._track_distance(q), d.gate_m) if tracking else 0.0 for q in order}
+
+        def start_distance(chain: List[_Dash]) -> float:
+            return 0.5 * (self._track_distance(chain[0]) + self._track_distance(chain[1]))
+
+        best: List[_Dash] = []
+        best_score = -1e9
+        for i, a in enumerate(order[:5]):
+            dist_a = float(np.hypot(*a.center))
+            if dist_a > d.start_max_dist_m:
+                break
+            if id(a) in self._hidden and not (tracking and off_track[id(a)] < 0.5 * d.gate_m):
+                continue
+            for b in order[i + 1:]:
+                gap = float(np.hypot(*(b.center - a.center)))
+                if not d.link_min_m <= gap <= d.link_max_m:
+                    continue
+                chain = self._fit_part(self._grow(a, b, order, off_track))
+                # many dashes, starting close to the car, continuing the recent line
+                score = min(len(chain), 5) - 6.0 * dist_a
+                if tracking:
+                    score -= 6.0 * max(0.0, start_distance(chain) - 0.5 * d.gate_m)
+                if score > best_score:
+                    best, best_score = chain, score
+        if not best:
+            return [], False
+        if tracking:
+            ok = start_distance(best) <= gate
+        else:
+            ok = len(best) >= d.cold_start_dashes
+        if ok:
+            self._pending = 0
+            self._chain = best
+            return best, False
+        self._pending += 1
+        if self._pending >= d.gate_confirm_frames:
+            self._pending = 0
+            self._chain = best
+            return best, False
+        return [], False

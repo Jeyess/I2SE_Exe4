@@ -14,7 +14,7 @@ from src.main import main
 from src.vision import LaneDetector
 
 
-def race(track, duration=60.0, lateral=0.0, yaw=0.0, s0=0.0, brightness=1.0):
+def race(track, duration=60.0, lateral=0.0, yaw=0.0, s0=0.0, brightness=1.0, distance=None):
     cfg = Config()
     car = SimCarInterface(track, cfg)
     det = LaneDetector(cfg.vision, cfg.camera)
@@ -24,6 +24,8 @@ def race(track, duration=60.0, lateral=0.0, yaw=0.0, s0=0.0, brightness=1.0):
         car.sim.brightness = brightness
         dt = 1.0 / car.fps
         for _ in range(int(duration * car.fps)):
+            if distance and car.sim.stats.progress_m >= distance:
+                break
             ok, frame = car.read_frame()
             wheel, speed = ctl.update(det.detect(frame), dt)
             assert 0 <= wheel <= 100 and 0 <= speed <= 100
@@ -42,9 +44,13 @@ def test_clean_lap_under_60s(track):
 
 @pytest.mark.parametrize("track,lateral,yaw", [("primary", 0.075, -15.0), ("unseen", -0.075, 15.0)])
 def test_recovers_from_offset_start(track, lateral, yaw):
-    st = race(track, duration=15.0, lateral=lateral, yaw=yaw, s0=1.0)
+    """After 5 m the car is where an undisturbed car would be.  (The offset itself depends on the
+    place: in bends the car always runs a few centimetres off the centre line.)"""
+    st = race(track, duration=20.0, lateral=lateral, yaw=yaw, s0=1.0, distance=5.0)
+    ref = race(track, duration=20.0, s0=1.0, distance=5.0)
+    assert st.progress_m >= 5.0 and ref.progress_m >= 5.0
     assert st.offtrack_events == 0
-    assert abs(st.lateral_m) < 0.05
+    assert abs(st.lateral_m - ref.lateral_m) < 0.01
 
 
 @pytest.mark.parametrize("brightness", [0.7, 1.3])

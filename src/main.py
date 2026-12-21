@@ -7,7 +7,8 @@
     python src/main.py --mode video --input starter/video/20260629103348.mp4 --record --show-overlay
 
     # 3) Live physical RC car (WiFi RTSP + UDP), or a local webcam with --camera 0
-    python src/main.py --mode live --record
+    python src/main.py --mode live --dry-run --record                # never drives the car
+    python src/main.py --mode live --max-throttle 0x8E --record      # gentle first laps
 
 Kill switch (any mode): ESC, q or SPACE -> speed 0, wheel 50, disconnect, flush recordings.
 """
@@ -27,7 +28,7 @@ if ROOT not in sys.path:
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
-from src.config import Config, load_config  # noqa: E402
+from src.config import CarConfig, Config, load_config  # noqa: E402
 from src.controller import (STOP_SPEED, STOP_WHEEL, AutonomousController,  # noqa: E402
                             RealCarInterface, SimCarInterface)
 from src.overlay import render_overlay  # noqa: E402
@@ -40,10 +41,11 @@ KILL_KEYS = (27, ord("q"), ord(" "))
 class Pipeline:
     """vision -> control -> overlay for one frame, with timing statistics."""
 
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, banner: str = ""):
         self.cfg = cfg
+        self.banner = banner
         self.detector = LaneDetector(cfg.vision, cfg.camera)
-        self.controller = AutonomousController(cfg.controller)
+        self.controller = AutonomousController(cfg.controller, cfg.vehicle, cfg.planner)
         self.proc_times: List[float] = []
         self.valid_frames = 0
         self.frames = 0
@@ -58,7 +60,7 @@ class Pipeline:
         overlay = None
         if frame is not None:
             overlay = render_overlay(frame, est, wheel, speed, self.cfg.overlay,
-                                     extra_lines=extra_lines, minimap=minimap)
+                                     extra_lines=extra_lines, minimap=minimap, banner=self.banner)
         self.proc_times.append(time.perf_counter() - t0)
         self.frames += 1
         self.valid_frames += int(est.valid)
@@ -173,6 +175,7 @@ def run_video(args, cfg: Config) -> int:
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     print(f"[video] {args.input}: {w}x{h} @ {fps:.2f} FPS, {total} frames")
     dt = 1.0 / fps
+    cfg.controller.full_lock_curvature = cfg.car.full_lock_curvature      # real footage
     pipe = Pipeline(cfg)
     recorder = RaceRecorder(fps, (w, h), tag="video", cfg=cfg.recorder) if args.record else None
     limit = args.max_frames or (int(args.duration * fps) if args.duration else 0)
@@ -217,21 +220,38 @@ def run_video(args, cfg: Config) -> int:
 # =============================================================================
 def run_live(args, cfg: Config) -> int:
     source = args.camera if args.camera is not None else None
-    car = RealCarInterface(cfg.car, video_source=source)
+    if args.max_throttle is not None:
+        cfg.car.throttle_cap = args.max_throttle
+    car = RealCarInterface(cfg.car, video_source=source, dry_run=args.dry_run)
+    cfg.controller.full_lock_curvature = cfg.car.full_lock_curvature
+    cfg.controller.speed_cap = min(cfg.controller.speed_cap, car.protocol.throttle_cap_as_speed())
     try:
         car.connect()
     except ConnectionError as exc:
         print(exc)
         return 2
-    pipe = Pipeline(cfg)
+    pipe = Pipeline(cfg, banner="DRY RUN" if args.dry_run else "")
     duration = args.duration if args.duration else cfg.sim.race_duration_s
     recorder = None
+    rec_start = rec_end = 0.0
     show = not args.headless
     t0 = time.monotonic()
     last = t0
     no_frame_since: Optional[float] = None
     print(f"[live] connected to {car.video_source!r} @ {car.fps:.1f} FPS -- racing for {duration:.0f}s. "
           f"ESC/q/SPACE = emergency stop.")
+    if args.dry_run:
+        print("[live] DRY RUN: no UDP packets are sent. Wheel/Speed are only what the car WOULD get.")
+    else:
+        c, to_byte = cfg.controller, car.protocol.speed_to_byte
+        top = min(c.max_speed, c.speed_cap)
+        print(f"[live] MOTOR ENABLED: top speed {top:.0f}% (0x{to_byte(top):02X}), "
+              f"corner entry {min(c.corner_speed, top):.0f}% (0x{to_byte(min(c.corner_speed, top)):02X}), "
+              f"push at full lock {min(c.scrub_speed, c.speed_cap):.0f}% "
+              f"(0x{to_byte(min(c.scrub_speed, c.speed_cap)):02X}).")
+        if c.speed_cap < c.min_rolling_speed - 0.2:
+            print(f"[live] WARNING: --max-throttle is below 0x{to_byte(c.min_rolling_speed):02X}; "
+                  f"the car may stall in corners.")
     try:
         while time.monotonic() - t0 < duration:
             ok, frame = car.read_frame(timeout=0.5)
@@ -248,7 +268,9 @@ def run_live(args, cfg: Config) -> int:
             no_frame_since = None
             if recorder is None and args.record:
                 h, w = frame.shape[:2]
-                recorder = RaceRecorder(car.fps, (w, h), tag="live", cfg=cfg.recorder)
+                recorder = RaceRecorder(car.fps, (w, h), tag="live_dryrun" if args.dry_run else "live",
+                                        cfg=cfg.recorder)
+                rec_start = now
             dt = min(max(now - last, 1e-3), 0.2)
             last = now
             lines = [f"Time left {max(0.0, duration - (now - t0)):4.1f}s"]
@@ -256,6 +278,7 @@ def run_live(args, cfg: Config) -> int:
             car.send(wheel, speed)
             if recorder:
                 recorder.write(frame, overlay, wheel, speed)
+                rec_end = now
             if show:
                 h, w = overlay.shape[:2]
                 cv2.imshow("Amazing Race - LIVE (ESC/q/SPACE = emergency stop)",
@@ -273,9 +296,26 @@ def run_live(args, cfg: Config) -> int:
         if show:
             cv2.destroyAllWindows()
     print(f"[live] {pipe.summary()}")
+    if car.watchdog_stops:
+        print(f"[live] WARNING: the main loop froze; the watchdog stopped the car {car.watchdog_stops}x.")
     if recorder:
         print(f"[live] recorded {recorder.frames} frames -> {recorder.out_dir}")
+        print(f"[live] video length {recorder.frames / recorder.fps:.1f} s at {recorder.fps:.0f} FPS, "
+              f"real time {rec_end - rec_start:.1f} s")
     return 0
+
+
+def throttle_byte(text: str) -> int:
+    """Throttle byte as hex (0x8A) or decimal (138), checked against the car's forward range."""
+    c = CarConfig()
+    try:
+        value = int(text, 0)
+    except ValueError:
+        value = -1
+    if not c.throttle_min_moving <= value <= c.throttle_max:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a throttle byte from 0x{c.throttle_min_moving:02X} to 0x{c.throttle_max:02X}")
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -290,6 +330,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--headless", action="store_true", help="no window (sim/live)")
     ap.add_argument("--manual", action="store_true", help="drive the simulator with WASD/arrow keys")
     ap.add_argument("--camera", type=int, default=None, help="live mode: local webcam index instead of RTSP")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="live mode: video, vision, overlay and recording, but no command is ever sent to the car")
+    ap.add_argument("--line-color", choices=["auto", "white", "black"], default=None,
+                    help="centre dashes: white on asphalt, black on a white mat, or auto (default)")
+    ap.add_argument("--max-throttle", type=throttle_byte, default=None, metavar="BYTE",
+                    help="live mode: highest throttle byte ever sent, e.g. 0x8E (gentle); it only lowers the speed, "
+                         "the normal top speed is ControllerConfig.max_speed")
     ap.add_argument("--config", default=None, help="optional JSON file overriding src/config.py values")
     ap.add_argument("--max-frames", type=int, default=0, help="stop after N frames (quick tests)")
     ap.add_argument("--scale", type=float, default=1.5, help="sim window scale factor")
@@ -297,8 +344,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    if args.mode != "live" and (args.dry_run or args.max_throttle is not None):
+        ap.error("--dry-run and --max-throttle only apply to --mode live")
     cfg = load_config(args.config)
+    if args.line_color:
+        cfg.vision.line_color = args.line_color
     if args.mode == "sim":
         return run_sim(args, cfg)
     if args.mode == "video":

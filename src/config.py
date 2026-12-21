@@ -17,6 +17,8 @@ from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Optional, Union
 
+import numpy as np
+
 
 @dataclass
 class CameraConfig:
@@ -31,11 +33,93 @@ class CameraConfig:
     height: int = 360
     hfov_deg: float = 110.0     # horizontal field of view
     pitch_deg: float = -4.0     # downward tilt of the optical axis (negative = up)
-    height_m: float = 0.06      # lens height above the ground plane
+    height_m: float = 0.06
+    fisheye: float = 0.0                 # barrel distortion: r_ideal = tan(k r) / k, r in focal lengths      # lens height above the ground plane
+
+
+@dataclass
+class DarkLineConfig:
+    """White mat with BLACK centre dashes and solid black borders (``src/vision_dark.py``).
+
+    Measured on the first dry run with the real car (2026-12-21, 1280x720): mat V 143-205,
+    concrete floor V 83-116, dashes V 17-95; horizon at 55-57 % of the frame height.
+    The two border lines are ~3.55 lens heights apart.  Only that ratio is measurable from
+    video, so all lengths below assume a 0.30 m lane (``VisionConfig.lane_width_m``).
+    """
+
+    camera_height_m: float = 0.0845       # = 0.30 m lane / 3.55
+    camera_pitch_deg: float = -5.0        # horizon at row ~200 of 360
+
+    # Fields named as in VisionConfig replace the asphalt values.
+    roi_top_frac: float = 0.58            # strictly below the horizon
+    max_forward_m: float = 1.0
+    dash_min_length_m: float = 0.012
+    dash_max_length_m: float = 0.085      # real dashes ~0.035 m; longer = border line
+    dash_max_thickness_m: float = 0.045
+    dash_min_aspect: float = 1.0          # hand-drawn dashes are nearly square
+    dash_min_fill: float = 0.45
+    dash_min_road_ring: float = 0.75      # share of white mat around a dash
+    dash_side_ring: float = 0.60          # ... and separately on its left and right side
+    dash_min_area_m2: float = 1.8e-4      # dashes ~3.5e-4 .. 7e-4, in the U-turns only ~2e-4
+    dash_min_width_m: float = 0.0065      # mean width: dashes 0.007-0.013, border scraps 0.005-0.007
+    dash_slack_px: float = 2.0            # length tolerance in image rows (far dashes are blurred)
+    chain_min_dashes: int = 2
+    fit_max_reach_m: float = 0.45
+    max_near_offset_m: float = 0.45
+    max_curvature: float = 10.0
+    max_fit_residual_m: float = 0.03
+    min_forward_span_m: float = 0.04
+    lookahead_m: float = 0.28             # closed-loop test on a white mat: ~half the error of 0.35
+    edge_fallback: bool = False           # floor, shoes and borders must never replace the dashes
+
+    # Mat and ink thresholds
+    mat_min_v: int = 120                  # darker than this is never mat (floor <= 116)
+    mat_rel_v: float = 0.78               # mat: V above this share of the median mat brightness
+    mat_max_saturation: int = 70          # pink mat, wood and skin are more colourful
+    mat_min_share: float = 0.10           # less mat than this in the lower image: no estimate
+    ink_rel_v: float = 0.72               # ink: V below this share of the median mat brightness
+
+    # Dash chain (distances between dash centres; the real spacing is ~0.075 m)
+    link_min_m: float = 0.03
+    link_max_m: float = 0.15              # bridges one missed dash; longer links reached border stubs
+    link_max_turn_deg: float = 55.0
+    link_turn_cost: float = 3.0           # prefers going straight on over a nearer blob to the side
+    link_track_cost: float = 1.0          # prefers dashes near the recently tracked line
+    curve_lead_m: float = 0.03            # the line starts this far before the first dash centre
+    start_max_dist_m: float = 0.50        # the chain must start this close to the car
+
+    # Border points for the planner
+    border_step_px: int = 12              # one direction every this many image columns
+    border_min_px: int = 140              # ink this long in the 640 px image is a border line, never a dash
+    edge_range_m: float = 0.60            # real metres; the mat's edge is looked for up to here
+    edge_min_width_m: float = 0.025       # ... and is no white mat for longer than this (lines ~0.004)
+    edge_half_width_m: float = 0.010      # ... and at least twice this wide across
+    border_link_m: float = 0.04           # real metres; border points have a neighbour this close
+    border_min_offset_m: float = 0.03     # real metres; the lane reaches 0.065 m to either side
+
+    # The real lens, for points handed to the planner in real metres.  Fitted to ~250 frames of a
+    # live run with the overhead map of the mat (0.6 cm rms).  The detector keeps its simpler
+    # pinhole model above, in which all its limits are tuned.
+    lens: CameraConfig = field(default_factory=lambda: CameraConfig(
+        hfov_deg=95.0, pitch_deg=-4.66, height_m=0.0439, fisheye=0.819))
+
+    # Temporal gate: a chain away from the recent line is ignored until it persists
+    gate_m: float = 0.07
+    gate_growth_m: float = 0.02           # wider for every frame without a detection
+    gate_confirm_frames: int = 5
+    cold_start_dashes: int = 3            # first lock needs a longer chain than tracking
+    confidence_per_dash: float = 0.22     # 2 dashes = 0.44 -> low-confidence speed
 
 
 @dataclass
 class VisionConfig:
+    # --- Track type -----------------------------------------------------------
+    # "white": white dashes on dark asphalt; "black": black dashes on a white mat;
+    # "auto": decided from the brightness of the surface in front of the car, then kept.
+    line_color: str = "auto"
+    auto_latch_frames: int = 5
+    dark: DarkLineConfig = field(default_factory=DarkLineConfig)
+
     # --- Region of interest -------------------------------------------------
     # Image rows above this fraction of the frame height are ignored entirely
     # (horizon, wall, desks, distant parallel lanes): only the mat in front of the car.
@@ -61,6 +145,8 @@ class VisionConfig:
     dash_min_aspect: float = 1.6          # length / thickness (single checker squares are ~1)
     dash_min_fill: float = 0.50           # blob pixels / image min-area-rect (rejects zig-zags)
     dash_min_road_ring: float = 0.65      # share of asphalt around the blob (rejects edge lines)
+    dash_side_ring: float = 0.0           # same, for the left and right half separately (0 = off)
+    dash_slack_px: float = 0.0            # extra length allowed, in image rows at that distance
 
     # --- Global dash-chain linking -------------------------------------------
     chain_start_max_forward_m: float = 0.40   # a chain must start close to the car
@@ -122,24 +208,129 @@ class VisionConfig:
 
 @dataclass
 class ControllerConfig:
-    # Steering PID on e = cte + heading_gain * heading_error (both normalised).
-    # Tuned by headless grid search (see docs/results.md): ~2 cm mean lateral error.
+    # Steering PID on e = cte + heading_gain * heading_error (both normalised), plus a
+    # feed-forward for the bend ahead.  Output 1 = full lock (wheel 0 % or 100 %).
     kp: float = 0.45
+    kp_far: float = 0.5                  # gain grows with the error: kp * (1 + kp_far * e^2)
     ki: float = 0.02
     kd: float = 0.02
     heading_gain: float = 0.3
-    curvature_ff: float = 0.0            # feed-forward steering per (1/m) of curvature (+ = right)
+    # Early turn-in: steer for the arc that rounds the bend ahead (LaneEstimate.bend_curvature).
+    # A car has to start about one turning radius before a 90 degree corner.
+    full_lock_curvature: float = 6.6     # 1/m; simulator value, live/video use car.full_lock_curvature
+    corner_gain: float = 1.0             # 0 = no early turn-in
+    turn_in_start: float = 0.5           # feed-forward starts when the bend needs this share of full lock
+    turn_in_full: float = 0.9            # ... and is complete here (1.0 = last possible moment)
+    # Command-to-motion delay is ~0.45 s: at speed, treat the bend as this much closer than it looks.
+    turn_in_lead_m: float = 0.20         # at lead_speed; shrinks to 0 at corner_speed
+    lead_speed: float = 64.0
+    # Only the first part of a corner is visible from afar (90 deg looks like 40-55).  A clear bend
+    # is therefore taken to be at least this sharp (0 = believe what is visible).
+    min_corner_rad: float = 1.57
+    lead_memory_s: float = 0.5           # the car keeps its speed for a while after the throttle drops
+    bend_start_rad: float = 0.35         # smaller bends are left to the PID (keeps straights calm)
+    bend_full_rad: float = 0.9           # ... and from here on the bend counts fully
     integral_limit: float = 0.5
     max_wheel_rate: float = 450.0        # max |d wheel / dt| in %/s (<= 18 %/frame at 25 FPS)
 
-    # Dynamic speed (percent).
-    max_speed: float = 85.0
-    min_speed: float = 35.0
-    steer_slowdown: float = 0.55         # 0..1 speed loss at full steering lock
-    curvature_slowdown: float = 0.55     # 0..1 speed loss at curvature_ref
-    curvature_ref: float = 3.0           # 1/m ("sharp" corner)
-    low_confidence_speed: float = 25.0
+    # Dynamic speed (percent): from the straight-line speed (max_speed or speed_cap, whichever
+    # is lower) down to corner_speed as a bend comes into view or the steering demand rises.
+    max_speed: float = 64.0              # throttle byte 0x92; at 73 % the car reached 0.45 m/s and overran a corner
+    corner_speed: float = 50.0           # throttle byte 0x8F; also the speed of a blind turn
+    # Tyre scrub: at full lock 54 % turns the car only ~9 deg/s.  Once the entry momentum is gone
+    # (the wheels have been near full lock for scrub_delay_s), push harder until they straighten.
+    scrub_speed: float = 68.0            # throttle byte 0x93; may exceed max_speed, never speed_cap
+    scrub_wheel: float = 35.0            # "near full lock": wheel this far from centre (<15 % / >85 %)
+    scrub_delay_s: float = 0.6
+    # Same push on the white mat, where the real speed is measured from the dashes: only while the
+    # car crawls, and gone as soon as it moves (68 % that broke the scrub loose ran it off the mat).
+    crawl_mps: float = 0.045             # slower than this: push up to scrub_speed ...
+    brisk_mps: float = 0.08              # ... and none from here on
+    push_rise: float = 25.0              # %/s
+    caution_speed: float = 45.0          # throttle byte 0x8E, body about to touch a border line
+    caution_clearance_m: float = 0.005
+    min_rolling_speed: float = 36.5      # 0x8C: with the wheels at full lock the car stalls below this
+    slow_steer_start: float = 0.5        # steering demand (0..1) where slowing starts ...
+    slow_steer_full: float = 0.95        # ... and where corner_speed is reached
+    slow_heading_start: float = 0.4      # rad, same for the angle between car and line: no full
+    slow_heading_full: float = 0.8       # ... throttle before the car points along the new straight
+    max_speed_rise: float = 80.0         # %/s, accelerate gently out of corners (braking is immediate)
+    low_confidence_speed: float = 54.0
+    speed_cap: float = 100.0             # upper limit on every speed command (live: set from car.throttle_cap)
     lost_timeout_s: float = 0.5          # no valid lane for this long -> stop
+
+    # Blind corner: in a sharp turn the dashes leave the frame sideways before the next straight
+    # swings into view.  Keep turning at corner_speed until they are back, or stop.
+    blind_turn_s: float = 3.5            # longest blind turn, counted from the last frame with dashes
+    #                                      (2 s ended a live run half-way, still turning on the mat)
+    blind_wheel: float = 30.0            # committed to a turn: wheel this far from centre (<20 % / >80 %)
+    blind_memory_s: float = 0.3          # ... within this time before the dashes were lost
+    blind_edge_frac: float = 0.2         # or: whole visible line inside this outer part of the frame
+    relock_s: float = 0.2                # dashes back for this long -> the next blind turn gets full time
+    min_mat_share: float = 0.15          # less white mat than this just ahead: off the mat -> stop
+    edge_mat_share: float = 0.50         # same while no dash is seen (>= 0.7 on a whole real lap)
+
+
+@dataclass
+class VehicleConfig:
+    """Size of the car and its steering, in real metres.
+
+    Steering limits measured by placing the car on a map of the mat (live run 2026-12-21): at full
+    lock it turns right with ~13 cm radius but left only with ~21 cm."""
+
+    width_m: float = 0.042               # outside of the wheels
+    length_m: float = 0.068
+    axle_to_camera_m: float = 0.048      # the car turns about its rear axle, this far behind the lens
+    rear_overhang_m: float = 0.015       # rear bumper behind the rear axle
+    buffer_m: float = 0.030              # wanted distance between the body and a border line
+    left_lock_curvature: float = 4.8     # 1/m at wheel 0 %
+    right_lock_curvature: float = 7.4    # 1/m at wheel 100 %
+
+    def outline(self) -> np.ndarray:
+        """(N, 2) points (forward, right) around the body, from the middle of the rear axle."""
+        xs = np.linspace(-self.rear_overhang_m, self.length_m - self.rear_overhang_m, 5)
+        w = 0.5 * self.width_m
+        return np.array([(x, y) for y in (-w, w) for x in xs] + [(xs[0], 0.0), (xs[-1], 0.0)])
+
+    def curvature(self, steer):
+        """Curvature (1/m, + = right) for steering -1 .. +1."""
+        return np.where(np.asarray(steer) < 0.0, self.left_lock_curvature, self.right_lock_curvature) * steer
+
+
+@dataclass
+class PlannerConfig:
+    """Steering for the real car's size on the white mat (``src/planner.py``), in real metres."""
+
+    half_lane_m: float = 0.065           # dashes to either border line (lane ~13 cm)
+    response_delay_s: float = 0.44       # command -> visible motion, measured 0.44-0.48 s
+    segments_m: tuple = (0.09, 0.11, 0.14)   # a candidate path is one arc per segment
+    steps: int = 4                       # points checked per segment
+    centre_weight: float = 0.10          # rear axle on the dashes
+    border_weight: float = 1.0           # body closer to a border than VehicleConfig.buffer_m
+    outside_weight: float = 6.0          # body over a border line
+    edge_weight: float = 20.0            # body closer than edge_gap_m to the mat's edge: hard wall
+    edge_gap_m: float = 0.02
+    edge_votes: int = 12                 # sightings that make a mat edge real (a single frame may err)
+    stop_gap_m: float = 0.005            # best path still comes this close to the edge: stop
+    stop_reach_m: float = 0.09           # ... within this distance
+    angle_weight: float = 0.05           # end of the path parallel to the line
+    change_weight: float = 0.02          # calm steering
+    softness: float = 0.01               # blends nearly equal paths (no jumps between candidates)
+    brake_ahead_m: float = 0.30          # line watched for corners
+
+    # Local map and measured motion
+    cell_m: float = 0.005
+    map_radius_m: float = 0.40
+    dash_gap_m: float = 0.05
+    match_m: float = 0.02                # less than half a dash gap
+    map_keep: float = 0.7                # weight of the remembered position of a dash
+    relock_s: float = 2.0                # a line that does not continue the known one is ignored this long
+    border_range_m: float = 0.25
+    memory_s: float = 3.0                # border and edge points are forgotten after this time
+    extend_m: float = 0.25               # the line goes on straight beyond the last dash
+    speed_window_s: float = 0.32
+    min_speed_mps: float = 0.02
+    max_speed_mps: float = 0.40
 
 
 @dataclass
@@ -148,6 +339,8 @@ class SimConfig:
     mat_px_per_m: int = 400              # texture resolution of the generated track mat
     wheelbase_m: float = 0.08
     max_steer_deg: float = 28.0
+    left_lock_share: float = 1.0         # full-left curvature / full-right curvature
+    steer_trim: float = 0.0              # wheel % added by the car itself (servo/linkage offset)
     max_speed_mps: float = 1.2           # speed=100% in metres/second
     steer_latency_s: float = 0.06        # pure transport delay of steering commands
     steer_time_const_s: float = 0.05     # first-order steering servo lag
@@ -174,16 +367,27 @@ class CarConfig:
     steering_center: int = 0x80
     steering_min: int = 0x40             # full lock at wheel = 0 (left)
     steering_max: int = 0xC0             # full lock at wheel = 100 (right)
+    # Turning ability at full lock, 1/m in units where the lane is 0.30 m wide (real radius ~1.2 lane
+    # widths, plausible 2.0 .. 3.5 from the live runs).  Best estimate 2.7; assuming a bit
+    # less makes the car turn in earlier, which costs little if it turns better than that.
+    full_lock_curvature: float = 4.0
+    # Correction for a car that pulls to one side, in wheel % (negative = left), applied only when
+    # the UDP packet is built: wheel 50 % is sent as 50 + steer_trim (-6 -> 0x78), while 0 % and
+    # 100 % still reach full lock.  HUD and CSV show the wheel before this correction.
+    steer_trim: float = -6.0             # needed 42-44 % to go straight on 2026-12-21
     steering_invert: bool = False        # flip if the car steers the wrong way
 
     throttle_stop: int = 0x80
     throttle_min_moving: int = 0x84      # smallest byte that overcomes static friction
     throttle_max: int = 0x9A             # byte sent at speed = 100 (raise carefully!)
     throttle_invert: bool = False        # flip if "forward" drives backward
+    throttle_cap: int = 0xFF             # never send more than this (0xFF = no cap); CLI: --max-throttle
 
     heartbeat_hz: float = 20.0
     stop_repeats: int = 10
-    fallback_fps: float = 25.0           # used when the stream does not report FPS
+    command_timeout_s: float = 0.4       # no new command for this long -> heartbeat sends stop
+    stream_fps: float = 25.0             # measured RTSP rate (the stream itself wrongly reports 30)
+    fallback_fps: float = 25.0           # webcam only: used when it does not report FPS
 
 
 @dataclass
@@ -206,6 +410,8 @@ class Config:
     camera: CameraConfig = field(default_factory=CameraConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
     controller: ControllerConfig = field(default_factory=ControllerConfig)
+    vehicle: VehicleConfig = field(default_factory=VehicleConfig)
+    planner: PlannerConfig = field(default_factory=PlannerConfig)
     sim: SimConfig = field(default_factory=SimConfig)
     car: CarConfig = field(default_factory=CarConfig)
     overlay: OverlayConfig = field(default_factory=OverlayConfig)

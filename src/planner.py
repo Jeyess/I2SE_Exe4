@@ -1,0 +1,310 @@
+"""Path planning for a car with a real size (white mat with black lines).
+
+The camera sits at the nose, but the car turns about its rear axle, and it is about a third as
+wide as the lane.  Steering the camera along the dashes therefore drags the rear wheels over the
+inside line.  Two small classes fix that; all coordinates are (forward, right) in metres:
+
+* ``LocalMap`` remembers the last dashes and border points around the car, including those that
+  have already passed below the camera, and measures the car's real motion from the dashes.
+* ``PathPlanner`` tries many paths of three arcs, moves the whole body outline along each one
+  (after the car's response delay) and picks the one that keeps the body clear of the borders and
+  the rear axle near the dashes.  The car turns wider than the tightest corners, so the best path
+  often swings out before a corner; that follows from the costs, there is no special case for it.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import deque
+from dataclasses import dataclass
+from typing import Optional
+
+import cv2
+import numpy as np
+
+from src.config import PlannerConfig, VehicleConfig
+
+NO_POINTS = np.zeros((0, 2))
+
+
+def rotate(points: np.ndarray, yaw: float) -> np.ndarray:
+    """Turns (forward, right) points to the right by ``yaw``."""
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.stack([points[..., 0] * c - points[..., 1] * s, points[..., 0] * s + points[..., 1] * c], -1)
+
+
+class LocalMap:
+    """Dashes (in driving order) and border points in a fixed frame, plus the rear-axle pose in it."""
+
+    def __init__(self, cfg: PlannerConfig, vehicle: VehicleConfig):
+        self.c, self.lens = cfg, np.array([vehicle.axle_to_camera_m, 0.0])
+        self.reset()
+
+    def reset(self) -> None:
+        self.pos, self.yaw = np.zeros(2), 0.0
+        self.v = self.c.min_speed_mps        # measured speed (m/s) and turn rate (rad/s, + = right)
+        self.yaw_rate = 0.0
+        self.path, self.borders, self.edges = NO_POINTS, NO_POINTS, NO_POINTS
+        self._ages = {}                      # time of every border / edge point
+        self.seen = False                    # dashes of the followed line in this frame
+        self.lost_s = 0.0                    # time since that was last true
+        self._poses: deque = deque()         # (time, pos, yaw) of the last speed_window_s
+        self._time = 0.0
+
+    def to_car(self, points: np.ndarray) -> np.ndarray:
+        return rotate(points - self.pos, -self.yaw)
+
+    def _to_map(self, points: np.ndarray) -> np.ndarray:
+        return rotate(points + self.lens, self.yaw) + self.pos
+
+    def update(self, dashes: np.ndarray, borders: np.ndarray, curvature: float, dt: float,
+               chained: bool = True, edges: np.ndarray = NO_POINTS) -> None:
+        """One frame.  ``chained``: the dashes are a line in driving order, not just single finds.  ``curvature``: steering in effect, used only while no dash can be matched."""
+        c = self.c
+        # 1) expected motion since the last frame, 2) correction from the dashes seen again
+        turn = self.yaw_rate * dt if self.seen else self.v * dt * curvature
+        self.pos = self.pos + self.v * dt * np.array([math.cos(self.yaw + turn / 2), math.sin(self.yaw + turn / 2)])
+        self.yaw += turn
+        self.seen = len(dashes) > 0 and self._add_dashes(np.asarray(dashes, float), chained)
+        self.lost_s = 0.0 if self.seen else self.lost_s + dt
+        self.borders, self.edges = self._remember("borders", borders), self._remember("edges", edges)
+        if len(self.path):                                    # forget what is far behind
+            gone = np.hypot(*(self.path - self.pos).T) > c.map_radius_m
+            self.path = self.path[int(np.argmin(gone)):] if not gone.all() else NO_POINTS
+        self._time += dt
+        self._poses.append((self._time, self.pos, self.yaw))
+        while self._time - self._poses[0][0] > c.speed_window_s:
+            self._poses.popleft()
+        t0, p0, y0 = self._poses[0]
+        if self.seen and self._time - t0 > 0.5 * c.speed_window_s:
+            span = self._time - t0
+            self.v = float(np.clip(np.hypot(*(self.pos - p0)) / span, c.min_speed_mps, c.max_speed_mps))
+            self.yaw_rate = float(np.clip((self.yaw - y0) / span, -2.0, 2.0))
+
+    def _remember(self, name: str, points: np.ndarray) -> np.ndarray:
+        """Adds near points and forgets old ones (their place gets wrong as the map drifts)."""
+        near = points[np.hypot(points[:, 0], points[:, 1]) < self.c.border_range_m] if len(points) else NO_POINTS
+        known = np.vstack([getattr(self, name), self._to_map(near)])
+        ages = np.concatenate([self._ages.get(name, np.zeros(0)), np.full(len(near), self._time)])
+        keep = ages > self._time - self.c.memory_s
+        self._ages[name] = ages[keep]
+        return known[keep]
+
+    def _add_dashes(self, seen: np.ndarray, chained: bool) -> bool:
+        """Corrects the pose and extends the path; False if the dashes do not belong to it."""
+        c = self.c
+        if not len(self.path):
+            if chained:
+                self.path = self._to_map(seen)
+            return chained
+        matched = False
+        for _ in range(2):
+            now = self._to_map(seen)
+            gap = np.hypot(now[:, None, 0] - self.path[None, :, 0], now[:, None, 1] - self.path[None, :, 1])
+            near, i = gap.argmin(1), np.arange(len(seen))
+            ok = (gap[i, near] < c.match_m) & (gap.argmin(0)[near] == i)
+            if not ok.any():
+                break
+            matched = True
+            # rigid motion that puts the dashes back on the remembered ones (near ones count most)
+            a, b = now[ok], self.path[near[ok]]
+            w = 1.0 / np.maximum(np.hypot(seen[ok, 0], seen[ok, 1]), 0.1) ** 2
+            w /= w.sum()
+            ca, cb = (w[:, None] * a).sum(0), (w[:, None] * b).sum(0)
+            da, db = a - ca, b - cb
+            turn = math.atan2(float((w * (da[:, 0] * db[:, 1] - da[:, 1] * db[:, 0])).sum()),
+                              float((w * (da * db).sum(1)).sum()))
+            turn = float(np.clip(turn, -0.1, 0.1))
+            self.pos = cb + rotate(self.pos - ca, turn)
+            self.yaw += turn
+        now = self._to_map(seen)
+        if not chained:                                       # maybe the next dash after the known ones
+            step = now - self.path[-1]
+            gap = np.hypot(*step.T)
+            i = int(gap.argmin())
+            if len(self.path) > 1 and 0.5 * c.dash_gap_m < gap[i] < 1.6 * c.dash_gap_m:
+                last = self.path[-1] - self.path[-2]
+                if step[i] @ last > 0.5 * gap[i] * np.hypot(*last):
+                    self.path = np.vstack([self.path, now[i]])
+                    matched = True
+            return matched
+        gap = np.hypot(now[:, None, 0] - self.path[None, :, 0], now[:, None, 1] - self.path[None, :, 1])
+        j = int(gap[0].argmin())
+        if gap[0, j] < c.match_m:                             # same dash again: average, renew the rest
+            near = gap.argmin(1)
+            same = gap[np.arange(len(seen)), near] < c.match_m
+            now[same] += c.map_keep * (self.path[near[same]] - now[same])
+            self.path = np.vstack([self.path[:j], now])
+        elif gap[0, -1] < 2.5 * c.dash_gap_m:                 # first dash follows the last known one
+            self.path = np.vstack([self.path, now])
+        elif self.lost_s > c.relock_s:                        # really lost: start again
+            self.path = now
+            self._poses.clear()
+        else:                                                 # another line
+            return False
+        return True
+
+    def line(self) -> np.ndarray:
+        """The dashes as a smooth line in the car's frame, extended straight at both ends."""
+        p = self.to_car(self.path)
+        if len(p) < 2:
+            return p
+        for _ in range(2):                                    # corner cutting, as in the detector
+            a, b = p[:-1], p[1:]
+            p = np.vstack([p[:1], np.stack([0.75 * a + 0.25 * b, 0.25 * a + 0.75 * b], 1).reshape(-1, 2), p[-1:]])
+        head, tail = p[0] - p[min(4, len(p) - 1)], p[-1] - p[-min(4, len(p))]
+        far = np.linspace(0.02, self.c.extend_m, 12)[:, None]
+        return np.vstack([p[0] + far[::-1] * head / max(np.hypot(*head), 1e-6), p,
+                          p[-1] + far * tail / max(np.hypot(*tail), 1e-6)])
+
+
+@dataclass
+class Plan:
+    steer: float                             # -1 (full left) .. +1 (full right)
+    clearance_m: float                       # smallest distance body - border on the chosen path
+    edge_m: float                            # smallest distance body - end of the mat on its first part
+    demand: float                            # sharpest curvature of the line ahead, share of full lock
+
+
+class PathPlanner:
+    def __init__(self, cfg: PlannerConfig, vehicle: VehicleConfig):
+        self.c, self.vehicle = cfg, vehicle
+        self.map = LocalMap(cfg, vehicle)
+        self.outline = vehicle.outline()
+        # candidate paths: every combination of one curvature per segment.  The same steps to both
+        # sides (no pull on straights), then whatever the stronger side can do beyond that.
+        left, right = vehicle.left_lock_curvature, vehicle.right_lock_curvature
+        both, best = min(left, right), max(left, right) * (1.0 if right > left else -1.0)
+        extra = [] if left == right else [0.5 * (math.copysign(both, best) + best), best]
+        first = np.concatenate([both * np.linspace(-1.0, 1.0, 9), extra])
+        rest = np.concatenate([both * np.linspace(-1.0, 1.0, 5), extra[1:]])
+        self.fan = np.stack(np.meshgrid(first, rest, rest, indexing="ij"), -1).reshape(-1, 3)
+        self.reset()
+
+    def reset(self) -> None:
+        self.map.reset()
+        self.steer = 0.0
+        self._sent: deque = deque()          # (duration, steer) the car has not reacted to yet
+
+    def in_effect(self) -> float:
+        """Curvature the car is showing now, i.e. from the command one response delay ago."""
+        return float(self.vehicle.curvature(self._sent[0][1] if self._sent else self.steer))
+
+    def note_command(self, steer: float, dt: float) -> None:
+        """Call once per frame with the steering that is really sent."""
+        self.steer = steer
+        self._sent.append((dt, steer))
+        while sum(d for d, _ in self._sent) > self.c.response_delay_s + 1e-9:
+            self._sent.popleft()
+
+    # ------------------------------------------------------------------ paths
+    def _start(self):
+        """Rear axle at the moment a command sent now starts to act."""
+        x = y = yaw = 0.0
+        for d, u in self._sent:
+            step = self.map.v * d
+            turn = step * float(self.vehicle.curvature(u))
+            x, y, yaw = x + step * math.cos(yaw + turn / 2), y + step * math.sin(yaw + turn / 2), yaw + turn
+        return x, y, yaw
+
+    def _paths(self, start):
+        """Rear-axle positions and headings, (n paths, n steps) each."""
+        n = len(self.fan)
+        x, y, a = (np.full(n, q) for q in start)
+        out = []
+        for j, length in enumerate(self.c.segments_m):
+            h = length / self.c.steps
+            for _ in range(self.c.steps):
+                turn = h * self.fan[:, j]
+                x, y, a = x + h * np.cos(a + turn / 2), y + h * np.sin(a + turn / 2), a + turn
+                out.append((x, y, a))
+        return np.array(out).transpose(1, 2, 0)
+
+    # -------------------------------------------------------------- clearance
+    def _grids(self, line: np.ndarray, borders: np.ndarray):
+        """Distance to the line and free distance for a body point, on a grid around the car."""
+        c = self.c
+        size = (int(0.8 / c.cell_m), int(0.8 / c.cell_m))
+        px = (np.stack([line[:, 1] + 0.4, line[:, 0] + 0.2], 1) / c.cell_m * 16).round().astype(np.int32)
+        canvas = np.full(size, 255, np.uint8)
+        cv2.polylines(canvas, [px], False, 0, 1, cv2.LINE_8, 4)
+        off = cv2.distanceTransform(canvas, cv2.DIST_L2, 5) * c.cell_m
+        free = c.half_lane_m - off
+        near = self._distance(borders, size)
+        if near is not None:
+            free = np.where(free > 0.0, np.minimum(free, near), free)
+        return off, free, self._distance(self.map.to_car(self.map.edges), size, c.edge_votes)
+
+    def _distance(self, points: np.ndarray, size, votes: int = 1) -> Optional[np.ndarray]:
+        """Distance to the nearest of ``points`` on the grid, or None if there is none on it.
+        With ``votes`` only places count that have at least so many points within ~1 cm."""
+        c = self.c
+        row, col = ((points[:, 0] + 0.2) / c.cell_m).astype(int), ((points[:, 1] + 0.4) / c.cell_m).astype(int)
+        ok = (row >= 0) & (row < size[0]) & (col >= 0) & (col < size[1])
+        if votes > 1 and ok.any():
+            count = np.zeros(size, np.float32)
+            np.add.at(count, (row[ok], col[ok]), 1.0)
+            count = cv2.boxFilter(count, -1, (5, 5), normalize=False, borderType=cv2.BORDER_CONSTANT)
+            ok[ok] = count[row[ok], col[ok]] >= votes
+        if not ok.any():
+            return None
+        canvas = np.full(size, 255, np.uint8)
+        canvas[row[ok], col[ok]] = 0
+        return cv2.distanceTransform(canvas, cv2.DIST_L2, 5) * c.cell_m
+
+    def _look_up(self, grid: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        c = self.c
+        row = np.clip((x + 0.2) / c.cell_m, 0, grid.shape[0] - 1).astype(int)
+        col = np.clip((y + 0.4) / c.cell_m, 0, grid.shape[1] - 1).astype(int)
+        return grid[row, col]
+
+    def plan(self) -> Optional[Plan]:
+        """Best steering for the present map, or None without a line."""
+        c = self.c
+        line = self.map.line()
+        if len(line) < 2:
+            return None
+        off, free, edge = self._grids(line, self.map.to_car(self.map.borders))
+        x, y, a = self._paths(self._start())
+        ca, sa = np.cos(a)[..., None], np.sin(a)[..., None]
+        fwd, right = self.outline.T
+        body = x[..., None] + fwd * ca - right * sa, y[..., None] + fwd * sa + right * ca
+        clear = self._look_up(free, *body).min(-1)
+        tight = np.maximum(1.0 - clear / self.vehicle.buffer_m, 0.0)
+        end = np.stack([x[:, -1], y[:, -1]], 1)
+        i = np.hypot(end[:, None, 0] - line[None, :, 0], end[:, None, 1] - line[None, :, 1]).argmin(1)
+        i = np.clip(i, 1, len(line) - 1)
+        t = line[i] - line[i - 1]
+        angle = (a[:, -1] - np.arctan2(t[:, 1], t[:, 0]) + math.pi) % (2 * math.pi) - math.pi
+        cost = (c.centre_weight * (self._look_up(off, x, y) / c.half_lane_m) ** 2
+                + c.border_weight * tight ** 2 + c.outside_weight * np.maximum(-clear, 0.0) / self.vehicle.buffer_m).mean(1)
+        cost += c.angle_weight * angle ** 2 + c.change_weight * ((self.fan[:, 0] - float(self.vehicle.curvature(self.steer)))
+                                                                  / self.vehicle.left_lock_curvature) ** 2
+        to_edge = np.full(clear.shape, 1.0)
+        if edge is not None:
+            to_edge = self._look_up(edge, *body).min(-1)
+            cost += c.edge_weight * (np.maximum(1.0 - to_edge / c.edge_gap_m, 0.0) ** 2).mean(1)
+        best = int(cost.argmin())
+        w = np.exp(-(cost - cost[best]) / c.softness)
+        k = float((w * self.fan[:, 0]).sum() / w.sum())
+        return Plan(steer=k / abs(float(self.vehicle.curvature(math.copysign(1.0, k)))), clearance_m=float(clear[best].min()),
+                    edge_m=float(to_edge[best, np.cumsum(np.repeat(c.segments_m, c.steps)) / c.steps
+                                         <= c.stop_reach_m + 1e-9].min()),
+                    demand=self._demand(line))
+
+    def _demand(self, line: np.ndarray) -> float:
+        """Sharpest curvature of the line up to brake_ahead_m, as a share of full lock."""
+        ahead = line[(line[:, 0] > 0.0) & (np.hypot(line[:, 0], line[:, 1]) < self.c.brake_ahead_m)]
+        if len(ahead) < 3:
+            return 0.0
+        arc = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(ahead, axis=0).T))])
+        at = np.arange(0.0, arc[-1], 0.01)
+        w = 5                                                 # direction from 5 cm chords
+        if len(at) < 2 * w + 1:
+            return 0.0
+        p = np.stack([np.interp(at, arc, ahead[:, j]) for j in (0, 1)], 1)
+        d = p[w:] - p[:-w]
+        ang = np.unwrap(np.arctan2(d[:, 1], d[:, 0]))
+        k = (ang[w:] - ang[:-w]) / (w * 0.01)
+        k = k[np.abs(k).argmax()]
+        return float(min(k / self.vehicle.curvature(math.copysign(1.0, k)), 1.0))

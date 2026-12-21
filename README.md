@@ -97,14 +97,26 @@ python src/main.py --mode sim --track primary --duration 60 --record
 | Headless sim benchmark (no window, fast) | `python src/main.py --mode sim --track unseen --headless` |
 | Real FPV video overlay (Hardware Gate 1) | `python src/main.py --mode video --input starter/video/20260629103348.mp4 --record --show-overlay` |
 | Live physical RC car (car WiFi: RTSP video + UDP drive) | `python src/main.py --mode live --record` |
+| Live, dry run: video, vision, overlay and recording, but no commands sent | `python src/main.py --mode live --dry-run --record` |
+| Live, gentle first laps (throttle byte capped; below `0x8C` the car may stall in corners) | `python src/main.py --mode live --max-throttle 0x8E --record` |
 | Live mode with a local webcam instead of the car feed | `python src/main.py --mode live --camera 0` |
 | Test suite | `pytest -v` |
 
-**Kill switch:** `ESC`, `q` or `SPACE` sets `Speed = 0`, `Wheel = 50`, disconnects and flushes the recordings.
+**Kill switch:** `ESC`, `q` or `SPACE` sets `Speed = 0`, `Wheel = 50`, disconnects and flushes the recordings. In live mode the car is also stopped if the main loop sends no new command for 0.4 s.
+
+**Car size and borders (live):** on the white mat `src/planner.py` steers the whole car body (4.2 x 6.8 cm, turning about its rear axle 4.8 cm behind the camera), not just the camera. It remembers the dashes, border lines and mat edge around the car, tries several hundred short paths after the 0.44 s response delay, and takes the one that keeps the body away from the borders. Sizes and steering limits are in `VehicleConfig`, weights in `PlannerConfig`. If even the best path would leave the mat, the car stops.
+
+**Speed and lost dashes (live):** at most 64 % (`0x92`) on straights, 50 % (`0x8F`) in corners, 45 % (`0x8E`) when the body is about to touch a border. While the car crawls (< 4.5 cm/s, measured from the dashes) the throttle rises to at most 68 % (`0x93`) and drops again as soon as it moves. `--max-throttle` can only lower all that. Without visible dashes the car follows the remembered line for up to 3.5 s, then stops.
+
+**Left steering limit:** measured at full lock, the car turns right with ~13 cm radius but left only with ~21 cm, which is too wide for the U-turns of the lab mat. Step 5 of `scripts/bench_test.py` tests bytes below `0x40` with the motor off. A value that helps goes into a JSON file for `--config`, e.g. `{"car": {"steering_min": 48}}`; set `vehicle.left_lock_curvature` (1/m) to the newly measured value.
+
+**Steering trim (live):** if the car pulls to one side, change `car.steer_trim` in `src/config.py` (wheel %, negative = left). Only the UDP packet is corrected, so the overlay and `commands.csv` show 50 % for straight ahead, and full lock stays available.
+
+**Track type:** `--line-color white` tracks white dashes on asphalt, `--line-color black` tracks black dashes on a white mat. The default, `auto`, decides from the surface in front of the car during the first frames.
 
 **Recordings:** `--record` writes `recordings/<timestamp>_<mode>/original.mp4`, `overlay.mp4` and `commands.csv` (`time,frame,wheel,speed`), with one row per video frame at the source frame rate.
 
-**Tuning:** all thresholds, PID gains, speeds, camera geometry and the car's IP/ports are in [`src/config.py`](src/config.py). To override them without editing code, pass a partial JSON file such as `{"vision": {"lane_width_m": 0.25}, "car": {"ip": "192.168.1.1"}}` with `--config my.json`.
+**Tuning:** all thresholds, PID gains, speeds, camera geometry and the car's IP/ports are in [`src/config.py`](src/config.py). To override them without editing code, pass a partial JSON file such as `{"vehicle": {"buffer_m": 0.025}, "car": {"ip": "192.168.1.1"}}` with `--config my.json`.
 
 ---
 

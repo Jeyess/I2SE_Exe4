@@ -1,4 +1,8 @@
-"""Real-time lane-centre detector: tracks the white dashed centre line.
+"""Real-time lane-centre detector: tracks the dashed centre line.
+
+This module handles white dashes on dark asphalt.  For black dashes on a white mat
+(``VisionConfig.line_color`` "black", or "auto" on a bright surface) ``detect`` hands the
+frame to ``src.vision_dark.DarkDashDetector``, which reuses the fit/hold/clip code below.
 
 Pipeline (cheap OpenCV/numpy steps, ~2-4 ms per 640x360 frame):
 
@@ -59,6 +63,15 @@ class LaneEstimate:
     fit_residual_m: float = 0.0         # RMS distance of centre points to the fitted curve
     source: str = "none"                # "dashes" | "hold" | "edges" | "none"
     n_dashes: int = 0
+    # Road ahead, for early turn-in and braking (measured on the whole visible line)
+    bend: float = 0.0                   # rad, direction change of the line ahead (+ = right)
+    bend_curvature: float = 0.0         # 1/m, arc that starts now and rounds that bend (+ = right)
+    # Share of white mat in the bottom fifth of the image (None = not measured, e.g. on asphalt)
+    mat_share: Optional[float] = None
+    # Ground points (forward, right) in real metres from the camera, for src/planner.py (white mat only)
+    dashes_m: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))   # centres, in driving order
+    borders_m: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))  # first line or mat edge per direction
+    edges_m: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))    # end of the mat per direction
 
 
 @dataclass
@@ -134,6 +147,9 @@ class LaneDetector:
         self._last_dash_curve: Optional[np.ndarray] = None
         self._curve: Optional[np.ndarray] = None  # ground curve of the latest estimate
         self._anchor_x: Optional[float] = None    # image column of the last bottom anchor
+        self._dark: Optional["LaneDetector"] = None   # black-on-white detector, created when needed
+        self._black: Optional[bool] = {"white": False, "black": True, "auto": None}[c.line_color]
+        self._votes = 0                           # consecutive clear "auto" decisions (+ black, - white)
         # debug views: image-ROI masks, accepted dashes, chosen chain
         self.last_mask: Optional[np.ndarray] = None
         self.last_white: Optional[np.ndarray] = None
@@ -201,10 +217,11 @@ class LaneDetector:
             gf, gl = self.g_f[ys, xs], self.g_lat[ys, xs]
             (_, _), (ga, gb), _ = cv2.minAreaRect(np.stack([gf, gl], 1).astype(np.float32))
             length, thick = max(ga, gb), min(ga, gb)
+            slack = c.dash_slack_px * float(gf.mean()) ** 2 / (self.cam.fy * self.cam.cam_h)
             pix = float(gf.mean()) / self.cam.fx                # ground size of one pixel
-            if not (c.dash_min_length_m <= length <= c.dash_max_length_m):
+            if not (c.dash_min_length_m <= length <= c.dash_max_length_m + slack):
                 continue
-            if thick > c.dash_max_thickness_m or length / max(thick, pix) < c.dash_min_aspect:
+            if thick > c.dash_max_thickness_m + slack or length / max(thick, pix) < c.dash_min_aspect:
                 continue
             # ring test: the blob must be surrounded by asphalt (not an edge line / curb)
             pad = max(2, int(round(0.5 * min(rw, rh))) + 2)
@@ -215,6 +232,12 @@ class LaneDetector:
             ring &= ~white[y0:y1, x0:x1] & self.g_valid[y0:y1, x0:x1]
             if ring.sum() < 5 or float(road[y0:y1, x0:x1][ring].mean()) < c.dash_min_road_ring:
                 continue
+            if c.dash_side_ring > 0.0:
+                split = int(round(x + 0.5 * w)) - x0
+                patch = road[y0:y1, x0:x1]
+                if any(r.any() and float(p[r].mean()) < c.dash_side_ring
+                       for r, p in ((ring[:, :split], patch[:, :split]), (ring[:, split:], patch[:, split:]))):
+                    continue
             # principal direction (oriented away from the car) and end points
             pts = np.stack([gf, gl], 1)
             ctr = pts.mean(axis=0)
@@ -440,9 +463,36 @@ class LaneDetector:
     # --------------------------------------------------------------------- main
     def detect(self, frame: Optional[np.ndarray]) -> LaneEstimate:
         try:
+            if self._is_black_line(frame):
+                if self._dark is None:
+                    from src.vision_dark import DarkDashDetector   # (it subclasses this class)
+                    self._dark = DarkDashDetector(self.cfg, self.cam.cfg)
+                est = self._dark.detect(frame)
+                self.last_mask, self.last_white = self._dark.last_mask, self._dark.last_white
+                self.last_dashes, self.last_chain = self._dark.last_dashes, self._dark.last_chain
+                return est
             return self._detect(frame)
         except Exception:  # never let one corrupt frame crash a live race
             return self._fallback()
+
+    def _is_black_line(self, frame: Optional[np.ndarray]) -> bool:
+        """Track type. "auto" looks at the surface just ahead and keeps its answer for the rest
+        of the run once ``auto_latch_frames`` frames in a row agree."""
+        if self._black is not None:
+            return self._black
+        if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.size == 0:
+            return self._votes > 0
+        h, w = frame.shape[:2]
+        v, s = self._v_s(frame[int(0.75 * h)::4, w // 5:4 * w // 5:4].copy())
+        if float(v.std()) >= 2.0:                               # (blank frames do not vote)
+            d = self.cfg.dark
+            if float(((v >= d.mat_min_v) & (s <= d.mat_max_saturation)).mean()) > 0.6:
+                self._votes = max(self._votes, 0) + 1
+            elif float((v < 0.75 * d.mat_min_v).mean()) > 0.5:
+                self._votes = min(self._votes, 0) - 1
+            if abs(self._votes) >= self.cfg.auto_latch_frames:
+                self._black = self._votes > 0
+        return self._votes > 0
 
     def _detect(self, frame: Optional[np.ndarray]) -> LaneEstimate:
         if frame is None or not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.size == 0:
@@ -507,6 +557,31 @@ class LaneDetector:
                     return est
         return self._fallback()
 
+    @staticmethod
+    def _bend_ahead(curve: np.ndarray) -> Tuple[float, float]:
+        """(direction change, curvature of the arc that starts at the car and rounds it).
+
+        A corner of angle a whose vertex is d metres away is rounded by an arc that starts
+        now if its radius is d / tan(a / 2); a tighter arc may start later."""
+        step = np.hypot(*np.diff(curve, axis=0).T)
+        arc = np.concatenate([[0.0], np.cumsum(step)])
+        if arc[-1] < 0.12:
+            return 0.0, 0.0
+        # direction from 6 cm chords: hand-drawn dashes make shorter ones noisy
+        s0 = np.linspace(0.0, arc[-1] - 0.06, 16)
+        chord = [np.interp(s0 + 0.06, arc, curve[:, i]) - np.interp(s0, arc, curve[:, i]) for i in (0, 1)]
+        turn = np.unwrap(np.arctan2(chord[1], chord[0]))
+        turn -= turn[0]
+        i = int(np.argmax(np.abs(turn)))
+        bend = float(np.clip(turn[i], -math.pi / 2, math.pi / 2))
+        half = int(np.argmax(np.abs(turn) >= 0.5 * abs(turn[i])))
+        dist = float(np.hypot(*curve[0])) + float(s0[half]) + 0.03
+        return bend, math.tan(0.5 * bend) / max(dist, 0.05)
+
+    @staticmethod
+    def _dash_confidence(n_dashes: int) -> float:
+        return min(1.0, max(n_dashes, 1.5) / 3.0)             # one big foreground dash = 0.5
+
     def _estimate(self, f, lat, w, n_groups, source, zone, recent,
                   extend_m: float = 0.0) -> Optional[LaneEstimate]:
         c = self.cfg
@@ -531,6 +606,8 @@ class LaneDetector:
         curvature = float(2 * coef[0] / (1 + slope ** 2) ** 1.5)
         lat_l = float(curve[il, 1])
 
+        bend, bend_k = self._bend_ahead(curve) if source == "dashes" else (0.0, 0.0)
+
         # temporal smoothing of the outputs: generous jump clamp + light EMA
         prev = self.last if recent else None
         if prev is not None:
@@ -539,14 +616,17 @@ class LaneDetector:
             lat_l = k * lat_l + (1 - k) * prev.lateral_m
             heading = k * heading + (1 - k) * prev.heading
             curvature = k * curvature + (1 - k) * prev.curvature
+            bend = k * bend + (1 - k) * prev.bend
+            bend_k = k * bend_k + (1 - k) * prev.bend_curvature
         cte = float(np.clip(lat_l / (c.lane_width_m / 2.0), -1.0, 1.0))
         self._curve = curve
         if source == "dashes":
-            confidence = min(1.0, max(n_groups, 1.5) / 3.0)   # one big foreground dash = 0.5
+            confidence = self._dash_confidence(n_groups)
         else:
             confidence = float(min(1.0, len(f) / (0.6 * self.bev_h / c.row_step)) * (0.5 + 0.5 * w.mean()) * 0.8)
         return LaneEstimate(valid=True, confidence=confidence, cte=cte, heading=heading,
                             curvature=curvature, lateral_m=lat_l, polyline=poly,
                             image_size=(self.cam.w, self.cam.h), frames_since_valid=0, n_points=len(f),
                             near_lateral_m=float(curve[0, 1]), fit_residual_m=resid,
-                            source=source, n_dashes=n_groups if source == "dashes" else 0)
+                            source=source, n_dashes=n_groups if source == "dashes" else 0,
+                            bend=bend, bend_curvature=bend_k)
