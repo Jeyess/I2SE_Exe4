@@ -45,10 +45,10 @@ class DarkDashDetector(LaneDetector):
         self._hidden: Set[int] = set()
         self._real: Dict[int, Tuple[float, float]] = {}   # dash centres in true metres, by id
         self._pending = 0            # consecutive frames with a chain outside the gate
-        self._shade: Optional[np.ndarray] = None   # pink mat too dim for the dash mask (drivable)
+        self._around = np.ones((d.ink_local_px, d.ink_local_px), np.uint8)   # neighbourhood of an ink pixel
 
     def detect(self, frame):
-        self.last_mask = self.last_white = self._shade = None
+        self.last_mask = self.last_white = None
         self.last_dashes = []
         try:
             est = self._detect(frame)
@@ -57,7 +57,7 @@ class DarkDashDetector(LaneDetector):
             est, borders, edges = self._fallback(), np.zeros((0, 2)), np.zeros((0, 2))
         if frame is None:
             return est
-        near = None if self.last_mask is None else self._drivable()[-self.cam.h // 5:]
+        near = None if self.last_mask is None else self.last_mask[-self.cam.h // 5:]
         # the chain; without one, single dashes still tell the planner where it is
         use = self._chain if est.source == "dashes" else \
             sorted((q for q in self.last_dashes if id(q) not in self._hidden), key=lambda q: float(np.hypot(*q.center)))
@@ -67,10 +67,6 @@ class DarkDashDetector(LaneDetector):
             seen = self._real_ground(*self.cam.project_ground(f, -lat))
         return replace(est, mat_share=0.0 if near is None else float(near.mean()), dashes_m=seen,
                        borders_m=borders, edges_m=edges)
-
-    def _drivable(self) -> np.ndarray:
-        """Mat the car may drive on: the dash mask's mat plus pink in shade."""
-        return self.last_mask if self._shade is None else self.last_mask | self._shade
 
     def _real_ground(self, u, v) -> np.ndarray:
         """Pixels -> (forward, right) on the mat in real metres, with the calibrated lens."""
@@ -87,7 +83,7 @@ class DarkDashDetector(LaneDetector):
         if self.last_mask is None or self.last_white is None or not self.last_mask.any():
             return np.zeros((0, 2)), np.zeros((0, 2))
         cols = np.arange(d.border_step_px // 2, self.last_mask.shape[1], d.border_step_px)
-        blocked = ~self._drivable()
+        blocked = ~self.last_mask
         for q in self.last_dashes:                                   # dashes may be driven over
             half = max(8, int(1.2 * (q.y_bottom - q.y_top + 1)))
             x = int(self.cam.cx + self.cam.fx * q.center[1] / max(q.center[0], 0.05))
@@ -161,13 +157,16 @@ class DarkDashDetector(LaneDetector):
         if near.size < d.mat_min_share * v[half:].size:
             return np.zeros(v.shape, bool), np.zeros(v.shape, bool)
         ref = float(np.median(near[::7]))
-        mat = plain & (v >= max(d.mat_min_v, d.mat_rel_v * ref)) & self.g_valid
-        # pink in shade is still mat to drive on (no floor is pink), but too dim to be the white
-        # beside a dash: dashes keep the strict mask, so a dark corner of the lens is no dash
+        mat = plain & (v >= max(d.mat_min_v, d.mat_rel_v * ref))
+        ink = v < d.ink_rel_v * ref
         if d.pink_rel_v < d.mat_rel_v:
-            self._shade = pink & (v >= d.pink_rel_v * ref) & self.g_valid & ~mat
-        ink = (v < d.ink_rel_v * ref) & self.g_valid
-        return mat, ink
+            # pink in shade is still mat (no floor is pink): the lens darkens the picture's edges and
+            # corners.  There, ink must also be clearly darker than the mat around it, or a dim patch of
+            # mat would pass for a dash (dashes: V under 0.6 of their surroundings, lens shading ~0.85)
+            mat |= pink & (v >= d.pink_rel_v * ref)
+            around = cv2.dilate(v, self._around)
+            ink &= ~(pink & (v > d.ink_local_rel * around))
+        return mat & self.g_valid, ink & self.g_valid
 
     def _find_dashes(self, ink: np.ndarray, mat: np.ndarray) -> List[_Dash]:
         """Drops blobs too small or too thin for a dash at their distance (scraps of border

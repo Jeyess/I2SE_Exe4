@@ -87,7 +87,7 @@ def test_gentle_near_the_line_firm_away_from_it():
     assert large > 10 * small
 
 
-@pytest.mark.parametrize("cap", [63.6, 72.7, 100.0])          # --max-throttle 0x92, 0x94, none
+@pytest.mark.parametrize("cap", [77.3, 86.4, 100.0])          # --max-throttle 0x95, 0x97, none
 def test_brakes_before_the_corner_at_every_cap(cap):
     ctl = real_car(speed_cap=cap, max_speed=85.0)
     cfg = ctl.cfg
@@ -103,14 +103,14 @@ def test_brakes_before_the_corner_at_every_cap(cap):
 
 def test_default_top_speed_on_straights():
     _, s = settle(real_car(), est())
-    assert CarProtocol(CarConfig()).speed_to_byte(s) == 0x94
+    assert CarProtocol(CarConfig()).speed_to_byte(s) == 0x95
     assert settle(real_car(speed_cap=45.0), est())[1] == pytest.approx(45.0)     # the cap still lowers it
 
 
 def test_corner_speed_and_quick_exit():
     ctl = real_car()
     _, slow = settle(ctl, corner(0.30), n=8, dt=DT)
-    assert CarProtocol(CarConfig()).speed_to_byte(slow) == 0x90
+    assert CarProtocol(CarConfig()).speed_to_byte(slow) == 0x92
     out = [ctl.update(est(cte=-0.3, heading=-0.3), DT)[1] for _ in range(25)]    # line straight again
     assert out[0] < out[-1] == pytest.approx(ctl.cfg.max_speed)                  # full speed within 1 s
 
@@ -171,7 +171,7 @@ def test_throttle_boost_against_tyre_scrub():
     speeds = [ctl.update(e, DT)[1] for _ in range(50)]
     assert speeds[8] == pytest.approx(c.corner_speed)              # enters the corner slowly ...
     assert speeds[-1] == pytest.approx(c.scrub_speed)              # ... then pushes
-    assert CarProtocol(CarConfig()).speed_to_byte(c.scrub_speed) == 0x94
+    assert CarProtocol(CarConfig()).speed_to_byte(c.scrub_speed) == 0x96
     assert ctl.update(lost(), DT)[1] == pytest.approx(c.scrub_speed)       # also in a blind turn
     assert ctl.update(lost(mat_share=0.0), DT)[1] == 0.0                   # a stop always wins
     capped = real_car(speed_cap=60.0)

@@ -69,6 +69,8 @@ class LocalMap:
             self._drive += (drive - self._drive) * min(1.0, dt / c.speed_window_s)
             if not self.seen and self._gain is not None:
                 self.v = float(np.clip(self._gain * self._drive, c.min_speed_mps, c.max_speed_mps))
+        if not self.seen and abs(curvature) >= c.blind_turn_curvature:
+            self.v = min(self.v, c.blind_turn_mps)
         # 1) expected motion since the last frame, 2) correction from the dashes seen again
         turn = self.yaw_rate * dt if self.seen else self.v * dt * curvature
         self.pos = self.pos + self.v * dt * np.array([math.cos(self.yaw + turn / 2), math.sin(self.yaw + turn / 2)])

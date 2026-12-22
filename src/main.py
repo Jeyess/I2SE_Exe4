@@ -246,7 +246,7 @@ def run_live(args, cfg: Config) -> int:
         c, to_byte = cfg.controller, car.protocol.speed_to_byte
         top = min(c.max_speed, c.speed_cap)
         print(f"[live] MOTOR ENABLED: top speed {top:.0f}% (0x{to_byte(top):02X}), "
-              f"corner entry {min(c.corner_speed, top):.0f}% (0x{to_byte(min(c.corner_speed, top)):02X}), "
+              f"corner entry {min(c.mat_corner_speed, top):.0f}% (0x{to_byte(min(c.mat_corner_speed, top)):02X}) on the mat, "
               f"push at full lock {min(c.scrub_speed, c.speed_cap):.0f}% "
               f"(0x{to_byte(min(c.scrub_speed, c.speed_cap)):02X}).")
         if c.reverse_recovery:

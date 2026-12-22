@@ -33,6 +33,8 @@ MORE_LEFT_STEPS = (0x40, 0x38, 0x30, 0x28, 0x20)   # below 0x40 the starter neve
 REVERSE_STEPS = (0x7C, 0x7A, 0x78, 0x76, 0x74, 0x72)  # backwards, wheels off the ground
 FLOOR_REVERSE_STEPS = (0x72, 0x70, 0x6E, 0x6C)       # backwards on the mat at full right lock (0x76 did not move it)
 FLOOR_REVERSE_S = 1.0
+LOCK_THROTTLE_STEPS = (0x92, 0x96, 0x97, 0x98, 0x9A)  # on the mat at full left lock; 0x92 (63 %) = today's reference
+LOCK_THROTTLE_S = 1.5
 SWITCH_PAUSE_S = 0.3            # stop packets between forward and backward, as in a three-point turn
 FAILSAFE_DRIVE_S = 1.0
 FAILSAFE_MAX_SILENCE_S = 5.0    # then we stop the car ourselves
@@ -260,9 +262,32 @@ def floor_reverse(b: Bench) -> None:
           f'  {{"controller": {{"reverse_speed": {reverse_speed_for(0x6E):.1f}, "reverse_mps": 0.06}}}}')
 
 
+def speed_for(value: int) -> float:
+    """The controller's speed (%) that sends ``value`` forward."""
+    c = CarConfig()
+    return 100.0 * (value - c.throttle_min_moving) / (c.throttle_max - c.throttle_min_moving)
+
+
+def lock_throttle(b: Bench) -> None:
+    steer = CarConfig().steering_min
+    print("\n  ON THE MAT, wheels on the ground, at least 40 cm clear all round: at full left lock the car\n"
+          "  circles with a ~16 cm radius. Before each step mark the car's position and heading; after it note\n"
+          "  how far round the circle it got (e.g. a quarter = 90 deg ~ 25 cm) and whether it rolled smoothly,\n"
+          "  stalled, or the tyres broke loose and it suddenly surged. Put it back between steps.\n"
+          f"  Speed in cm/s = degrees / 360 * 100 cm / {LOCK_THROTTLE_S} s. Today 45-58 % gives ~2.5, 63 % ~3.7 cm/s.\n"
+          "  Press e to stop early (e.g. after a surge).")
+    for value in LOCK_THROTTLE_STEPS:
+        if confirm(f"FULL LEFT: steer=0x{steer:02X}, throttle=0x{value:02X} (= speed {speed_for(value):.0f} %) "
+                   f"for {LOCK_THROTTLE_S} s, then stop packets for {STOP_S} s."):
+            b.drive(steer, STOP, 0.3)                # wheels to full lock first, standing
+            b.drive(steer, value, LOCK_THROTTLE_S)
+            b.stop()
+
+
 SECTIONS = (("1. Stop check", stop_check), ("2. Steering", steering),
             ("3. Throttle sweep", throttle_sweep), ("4. Signal-loss failsafe", failsafe),
-            ("5. More left lock (servo only)", more_left), ("6. Reverse (three-point turns)", reverse_sweep))
+            ("5. More left lock (servo only)", more_left), ("6. Reverse (three-point turns)", reverse_sweep),
+            ("7. Throttle at full lock (on the mat)", lock_throttle))
 
 
 def main() -> int:
@@ -271,7 +296,7 @@ def main() -> int:
     ap.add_argument("--host", default=cfg.ip)
     ap.add_argument("--port", type=int, default=cfg.control_port)
     ap.add_argument("--section", type=int, choices=range(1, len(SECTIONS) + 1),
-                    help="run only this section, e.g. 6 (reverse)")
+                    help="run only this section, e.g. 6 (reverse) or 7 (full-lock throttle)")
     args = ap.parse_args()
 
     bench = Bench(args.host, args.port)

@@ -107,7 +107,7 @@ class AutonomousController:
         error *= 1.0 + c.kp_far * error * error              # gentle near the line, firm away from it
         # share of the full lock needed to round the bend with an arc that starts right here;
         # builds up shortly before the last possible moment, so the car does not cut the corner
-        share = clamp((self.pace - c.corner_speed) / max(c.lead_speed - c.corner_speed, 1e-6), 0.0, 1.0)
+        share = clamp((self.pace - c.lead_floor_speed) / max(c.lead_speed - c.lead_floor_speed, 1e-6), 0.0, 1.0)
         half = max(abs(math.tan(0.5 * est.bend)), 1e-3)
         distance = half / max(abs(est.bend_curvature), 1e-3)  # to the bend (see LaneEstimate)
         half = max(half, math.tan(0.5 * c.min_corner_rad * self.bend_weight(est)))
@@ -197,7 +197,7 @@ class AutonomousController:
             self.push = 0.0
             return self.wheel, 0.0
         top = min(c.max_speed, c.speed_cap)
-        low = min(c.corner_speed, top)
+        low = min(c.mat_corner_speed, top)
         need = max(plan.demand, abs(plan.steer))
         need = clamp((need - c.slow_steer_start) / max(c.slow_steer_full - c.slow_steer_start, 1e-6), 0.0, 1.0)
         # the same throttle gives very different speeds: ease off when the car runs faster than planned
@@ -216,10 +216,12 @@ class AutonomousController:
         near = self.near_time > (c.caution_after_s if v < c.brisk_mps else 0.0)
         if near:
             speed = min(speed, c.caution_speed)
-            push_to = low                                     # just enough not to strand
+            push_to = low                                     # crawling: only up to a blind turn's speed (a
+                                                              # full push while swinging wide overshot a hairpin)
         # scrub at full lock: the slower the car really rolls, the closer to scrub_speed.  A share of
-        # the gap, so the throttle stays steady while the demand wobbles.  Nothing is kept in store
-        # behind a border warning: a sudden full push broke the tyres loose (run 2026-12-22 11:54).
+        # the gap, so the throttle stays steady while the demand wobbles.  Brushing a border line it
+        # only builds while the car crawls (a sudden full push broke the tyres loose, run 2026-12-22
+        # 11:54).  Blind, the real speed is unknown: no push.
         rise = seen and abs(plan.steer) >= c.push_steer and v < (c.crawl_mps if near else c.brisk_mps)
         self.push = min(self.push + c.push_rise * dt, 1.0) if rise else max(self.push - c.push_fall * dt, 0.0)
         self.push = min(self.push, clamp((c.fast_mps - v) / (c.fast_mps - c.brisk_mps), 0.0, 1.0))
@@ -252,7 +254,7 @@ class AutonomousController:
         c, p, r = self.cfg, self.planner, self.recover
         r["t"] += dt
         side = r["side"]
-        if r["phase"] == "pause" and r["t"] >= c.recover_pause_s:
+        if r["phase"] == "pause" and r["t"] > c.recover_pause_s + 1e-6:    # whole frames standing
             room = p.room(float(p.vehicle.curvature(-side)), c.reverse_m, backwards=True, gap=c.reverse_gap_m)
             if room < c.reverse_min_m:                       # mat edge right behind: no turn possible
                 self.recover, self.gave_up = None, True
@@ -263,7 +265,7 @@ class AutonomousController:
                 p.map.coast(-c.reverse_mps * dt, float(p.vehicle.curvature(-side)))
                 return 50.0 - 50.0 * side, -c.reverse_speed
             r.update(phase="settle", t=0.0)
-        if r["phase"] == "settle" and r["t"] >= c.recover_pause_s:
+        if r["phase"] == "settle" and r["t"] > c.recover_pause_s + 1e-6:
             r.update(phase="forward", t=0.0, m=0.0)
             self.blind_time = self.blind_m = self.seen_time = 0.0
             return 50.0 + 50.0 * side, c.recover_speed
@@ -321,7 +323,10 @@ class AutonomousController:
         return self.wheel, self.speed
 
     def _send(self, wheel: float, speed: float, dt: float) -> Tuple[float, float]:
-        self._limit_wheel(wheel, dt)
+        if self.recover is not None and self.recover["phase"] in ("pause", "settle"):
+            self.wheel = clamp(wheel, 0.0, 100.0)             # standing: the servo gets the whole pause
+        else:
+            self._limit_wheel(wheel, dt)
         self._limit_speed(speed, dt)
         self.planner.note_command((self.wheel - 50.0) / 50.0, dt, self.speed)
         return self.wheel, self.speed

@@ -84,6 +84,8 @@ class DarkLineConfig:
                                           # car's corner of the picture is dim and purple (run 2026-12-22 14:47)
     mat_min_share: float = 0.10           # less mat than this in the lower image: no estimate
     ink_rel_v: float = 0.72               # ink: V below this share of the median mat brightness
+    ink_local_rel: float = 0.75           # pink ink: also darker than this share of the brightest mat nearby ...
+    ink_local_px: int = 25                # ... within this square (pixels at 640x360); shaded lens edges are ~0.85
 
     # Dash chain (distances between dash centres; the real spacing is ~0.075 m)
     link_min_m: float = 0.03
@@ -230,8 +232,9 @@ class ControllerConfig:
     turn_in_start: float = 0.5           # feed-forward starts when the bend needs this share of full lock
     turn_in_full: float = 0.9            # ... and is complete here (1.0 = last possible moment)
     # Command-to-motion delay is ~0.45 s: at speed, treat the bend as this much closer than it looks.
-    turn_in_lead_m: float = 0.20         # at lead_speed; shrinks to 0 at corner_speed
-    lead_speed: float = 73.0           # = max_speed
+    turn_in_lead_m: float = 0.20         # at lead_speed; shrinks to 0 at lead_floor_speed
+    lead_speed: float = 78.0             # = max_speed
+    lead_floor_speed: float = 55.0       # (the old corner_speed; corners are faster on the mat now)
     # Only the first part of a corner is visible from afar (90 deg looks like 40-55).  A clear bend
     # is therefore taken to be at least this sharp (0 = believe what is visible).
     min_corner_rad: float = 1.57
@@ -243,21 +246,29 @@ class ControllerConfig:
 
     # Dynamic speed (percent): from the straight-line speed (max_speed or speed_cap, whichever
     # is lower) down to corner_speed as a bend comes into view or the steering demand rises.
-    max_speed: float = 73.0              # throttle byte 0x94; reached 0.45 m/s once, see top_mps
-    corner_speed: float = 55.0           # throttle byte 0x90; also the speed of a blind turn
+    max_speed: float = 78.0              # throttle byte 0x95 (0x94 = 73 % ran the straights at 12-21 cm/s); see top_mps.
+                                         # 84 % (0x96) reached a simulated hairpin at 27 cm/s, too fast to get round
+    corner_speed: float = 63.0           # throttle byte 0x92; also the speed of a blind turn (asphalt)
+    mat_corner_speed: float = 73.0       # 0x94: the same on the mat (planner), and the most a crawl beside a
+                                         # border may push to (full lock ~10 cm/s, between the bench's 4.5 cm/s
+                                         # at 64 % and 16.5 cm/s at 82 %)
     # Tyre scrub: at full lock 54 % turns the car only ~9 deg/s.  Once the entry momentum is gone
     # (the wheels have been near full lock for scrub_delay_s), push harder until they straighten.
-    scrub_speed: float = 75.0            # throttle byte 0x94; may exceed max_speed, never speed_cap
+    scrub_speed: float = 82.0            # throttle byte 0x96; may exceed max_speed, never speed_cap.  Bench at full
+                                         # lock (2026-12-22): 82 % 16.5, 86 % 22, 100 % 31 cm/s, no loss of grip;
+                                         # the push stops by itself above brisk_mps, 88 % overshot more
     scrub_wheel: float = 35.0            # "near full lock": wheel this far from centre (<15 % / >85 %)
     scrub_delay_s: float = 0.6
     # Same push on the white mat, by the real speed measured from the dashes.
     brisk_mps: float = 0.08              # slower than this: go to scrub_speed and stay there ...
     fast_mps: float = 0.11               # ... none from here on (a car that broke loose left the mat)
-    crawl_mps: float = 0.025             # near a border: only below this, and only up to corner_speed
-    top_mps: float = 0.20                # faster than this on a straight: ease off, down to corner_speed
+    crawl_mps: float = 0.05              # near a border: only below this, and only up to mat_corner_speed (full lock
+                                         # crawls at 2-4 cm/s)
+    top_mps: float = 0.20                # faster than this on a straight: ease off, down to (mat_)corner_speed
     top_band_mps: float = 0.06           # ... when it is this much faster
     push_rise: float = 1.1               # share per second
-    caution_speed: float = 45.0          # throttle byte 0x8E, body about to touch a border line
+    caution_speed: float = 50.0          # throttle byte 0x8F, body about to touch a border line (45 % crawled
+                                         # tight corners at 2.5 cm/s for 18 s of the 95 s lap, run 2026-12-22 15:05)
     caution_clearance_m: float = 0.002   # planned body touches a border (0) or leaves the lane; not mere
                                          # closeness: a tight U-turn of the mat leaves only ~1 cm anyway
     caution_after_s: float = 0.10        # ... for this long (at once when faster than brisk_mps)
@@ -266,11 +277,11 @@ class ControllerConfig:
     push_edge_m: float = 0.08            # full push only this far from the end of the mat (planned body) ...
     push_edge_min_m: float = 0.03        # ... none from here on: tyres that break loose surge to 20 cm/s
     # Out of a corner: transition_speed until the line is known, nearly straight and lined up ahead
-    transition_speed: float = 59.0       # throttle byte 0x91
+    transition_speed: float = 68.0       # throttle byte 0x93 (73 % left the lane in 3 of 24 simulated laps)
     exit_clear_m: float = 0.22           # dashes known at least this far ahead
     exit_bend: float = 0.3               # sharpest bend within planner.exit_ahead_m, share of full lock
     exit_angle: float = 0.25             # rad between car and line
-    exit_rise: float = 25.0              # %/s from transition_speed up, once all that holds
+    exit_rise: float = 45.0              # %/s from transition_speed up, once all that holds
     min_rolling_speed: float = 36.5      # 0x8C: with the wheels at full lock the car stalls below this
     slow_steer_start: float = 0.5        # steering demand (0..1) where slowing starts ...
     slow_steer_full: float = 0.95        # ... and where corner_speed is reached
@@ -302,7 +313,8 @@ class ControllerConfig:
                                           # side has planner steps at 79.9 % and 89.9 % (run 2026-12-22 14:47)
     recover_tries: int = 3               # three-point turns per corner, then a real stop
     recover_reset_m: float = 0.15        # tries count again from 0 after this much normal driving
-    recover_pause_s: float = 0.3         # standing still before and after backing up (servo moves meanwhile)
+    recover_pause_s: float = 0.2         # standing still before and after backing up; the wheels jump to the
+                                         # other lock at its start (0.3 s with a 0.22 s ramp left the servo ~0.08 s)
     reverse_speed: float = 66.7          # backwards, same scale as forward: 66.7 % -> 0x6E (floor check 2026-12-22)
     reverse_mps: float = 0.023           # real backing speed at full lock on the pink mat (0x6E: 2.3 cm in 1 s)
     reverse_m: float = 0.055             # back up this far (~23 degrees at right lock), less if a mat edge is behind ...
@@ -380,6 +392,11 @@ class PlannerConfig:
     speed_window_s: float = 0.32
     standstill_speed: float = 36.0       # above this throttle the real speed grows about linearly
     min_speed_mps: float = 0.02
+    # Blind in a turn the speed per throttle learnt on the way in is far too high: full lock scrubs the
+    # car down to 2-4 cm/s (overhead videos 2026-12-22), and the dashes beside the lens edge overstate
+    # the speed 2-3x.  Overstated, the car turns too far on the map and the line seems to bend away.
+    blind_turn_curvature: float = 3.0    # 1/m (about half lock): turning at least this hard ...
+    blind_turn_mps: float = 0.05         # ... a blind car is taken to roll no faster than this
     max_speed_mps: float = 0.40
 
 

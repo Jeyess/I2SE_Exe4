@@ -240,6 +240,18 @@ def test_dim_pink_beside_the_car_is_no_mat_edge():
     assert ((old.edges_m[:, 0] < 0.25) & (old.edges_m[:, 1] > 0.0)).any()
 
 
+def test_dashes_beside_the_dim_right_edge_of_the_picture():
+    """Run 2026-12-22 15:46 at 41.1 s, in a right-hand bend: the next dashes run off along the picture's
+    right edge, where the lens dims the pink mat to V 120-150 (mat 196).  With only bright mat beside a
+    dash they were dropped, the car went blind and stopped; a dim patch is still no dash (local contrast)."""
+    frame = cv2.imread("tests/data/pink_right_edge.jpg")
+    right = detector().detect(frame).dashes_m
+    assert len(right) >= 3 and (right[:, 1] > 0.1).sum() >= 2                # the bend's dashes to the right
+    cfg = config()
+    cfg.vision.dark.pink_rel_v = cfg.vision.dark.mat_rel_v                    # bright mat only: just the nearest
+    assert len(LaneDetector(cfg.vision, cfg.camera).detect(frame).dashes_m) <= 1
+
+
 def test_mat_colours_can_be_limited_to_white():
     cfg = config()
     cfg.vision.dark.mat_colors = ("white",)

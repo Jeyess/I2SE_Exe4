@@ -137,11 +137,13 @@ class MeasuredCar:
 
     0.44 s from a command to its visible effect, real speeds (12-14 cm/s straight on at 64 %, only
     ~5 cm/s at full lock, where the tyres scrub) and separate steering limits (1/m) left and right.
-    Nothing above 68 % has been measured at full lock; those values continue the curve."""
+    Full lock as measured on the pink mat (bench section 7, 2026-12-22: 64 % 4.5, 82 % 16.5, 86 % 22,
+    91 % 24.5, 100 % 31 cm/s steady at a 15-16 cm radius, no loss of grip); 68-77 % is not measured
+    and taken on the straight line between 64 and 82 %.  Straight on above 77 % is a guess."""
 
-    SPEEDS = (0, 24, 40, 50, 54, 64, 68, 73, 77)
-    STRAIGHT = (0, 0, 0.03, 0.055, 0.07, 0.13, 0.16, 0.22, 0.26)
-    FULL_LOCK = (0, 0, 0.015, 0.022, 0.028, 0.040, 0.048, 0.062, 0.075)
+    SPEEDS = (0, 24, 40, 50, 54, 64, 68, 73, 77, 82, 86, 91, 100)
+    STRAIGHT = (0, 0, 0.03, 0.055, 0.07, 0.13, 0.16, 0.22, 0.26, 0.30, 0.33, 0.37, 0.42)
+    FULL_LOCK = (0, 0, 0.015, 0.022, 0.025, 0.045, 0.072, 0.105, 0.132, 0.165, 0.22, 0.245, 0.31)
 
     def __init__(self, track, cfg, left=7.4, right=7.4, pace=1.0, start=0.03, back_mps=0.023):
         import math
