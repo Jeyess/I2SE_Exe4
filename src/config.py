@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Optional, Tuple, Union
 
 import numpy as np
 
@@ -86,6 +86,17 @@ class DarkLineConfig:
     ink_rel_v: float = 0.72               # ink: V below this share of the median mat brightness
     ink_local_rel: float = 0.75           # pink ink: also darker than this share of the brightest mat nearby ...
     ink_local_px: int = 25                # ... within this square (pixels at 640x360); shaded lens edges are ~0.85
+    glare_rel: float = 0.9                # glossy ink: a stripe of glare up to glare_px wide between ink, darker
+    glare_px: int = 5                     # than this share of the mat nearby and nearly grey, is ink too (lights
+    glare_max_saturation: int = 80        # straight ahead split every dash into two thin halves, glare S 45-70 on
+                                          # pink S ~90: run 2026-12-22 18:28)
+    paint_rel: float = 0.85               # painted sign: pink darker than this share of the mat nearby is paint ...
+    sign_hole_m2: Tuple[float, float] = (0.002, 0.008)   # ... and a ring of it round this much mat (the start
+                                          # sign's light disc: 0.0035) is a sign: no dashes there (its arrow was
+                                          # followed as a line, run 2026-12-22 18:29)
+    sign_hole_max_m: float = 0.09         # ... round (disc 5.5 x 5.5 cm; mat strips between a border and the
+    sign_hole_round: float = 0.6          # floor that size: 13-15 x 3 cm)
+    sign_reach_px: int = 4                # paint this close to a sign belongs to it (glare cuts up its handle)
 
     # Dash chain (distances between dash centres; the real spacing is ~0.075 m)
     link_min_m: float = 0.03
@@ -249,6 +260,8 @@ class ControllerConfig:
     max_speed: float = 78.0              # throttle byte 0x95 (0x94 = 73 % ran the straights at 12-21 cm/s); see top_mps.
                                          # 84 % (0x96) reached a simulated hairpin at 27 cm/s, too fast to get round
     corner_speed: float = 63.0           # throttle byte 0x92; also the speed of a blind turn (asphalt)
+    mat_entry_speed: float = 68.0        # 0x93: braking for a corner or a too fast straight goes down to this
+                                         # this (at 73 % the car hit a 90 degree corner at ~30 cm/s, run 2026-12-22 16:54)
     mat_corner_speed: float = 73.0       # 0x94: the same on the mat (planner), and the most a crawl beside a
                                          # border may push to (full lock ~10 cm/s, between the bench's 4.5 cm/s
                                          # at 64 % and 16.5 cm/s at 82 %)
@@ -267,8 +280,19 @@ class ControllerConfig:
     top_mps: float = 0.20                # faster than this on a straight: ease off, down to (mat_)corner_speed
     top_band_mps: float = 0.06           # ... when it is this much faster
     push_rise: float = 1.1               # share per second
+    lock_push_rise: float = 2.5          # ... crawling beside a painted border at full lock, mat edge far away
     caution_speed: float = 50.0          # throttle byte 0x8F, body about to touch a border line (45 % crawled
                                          # tight corners at 2.5 cm/s for 18 s of the 95 s lap, run 2026-12-22 15:05)
+    lock_caution_speed: float = 68.0     # 0x93: the same at full lock with the end of the mat at least caution_edge_m
+                                         # away (bench at full lock: 50 % 2.5 cm/s, 64 % 4.5 cm/s; 73 % crossed a
+                                         # line in the simulated fast backwards lap) ...
+    caution_edge_m: float = 0.05         # ... down to caution_speed with the planned body caution_edge_min_m
+    caution_edge_min_m: float = 0.02     # from it (64 % rolls ~2 cm in the 0.44 s delay)
+    lock_push_speed: float = 82.0        # 0x96: a crawl at full lock beside a painted border may push to this, the
+                                         # end of the mat at least push_edge_m away (less closer to it)
+    mat_min_confidence: float = 0.0      # on the mat: below this lane confidence, low_confidence_speed (0: off;
+                                         # the map still matched the dashes while 2-dash chains held 54 % for
+                                         # 5.6 s of run 2026-12-22 17:51)
     caution_clearance_m: float = 0.002   # planned body touches a border (0) or leaves the lane; not mere
                                          # closeness: a tight U-turn of the mat leaves only ~1 cm anyway
     caution_after_s: float = 0.10        # ... for this long (at once when faster than brisk_mps)
@@ -378,6 +402,7 @@ class PlannerConfig:
     map_radius_m: float = 0.40
     dash_gap_m: float = 0.05
     match_m: float = 0.02                # less than half a dash gap
+    rematch_m: float = 0.06              # ... or this, for a chain shifted as a whole by less than match_m apart
     map_keep: float = 0.7                # weight of the remembered position of a dash
     relock_s: float = 2.0                # a line that does not continue the known one is ignored this long
     border_range_m: float = 0.25
@@ -395,8 +420,10 @@ class PlannerConfig:
     # Blind in a turn the speed per throttle learnt on the way in is far too high: full lock scrubs the
     # car down to 2-4 cm/s (overhead videos 2026-12-22), and the dashes beside the lens edge overstate
     # the speed 2-3x.  Overstated, the car turns too far on the map and the line seems to bend away.
-    blind_turn_curvature: float = 3.0    # 1/m (about half lock): turning at least this hard ...
-    blind_turn_mps: float = 0.05         # ... a blind car is taken to roll no faster than this
+    blind_turn_curvature: float = 3.0    # 1/m (about half lock): turning at least this hard, a blind car is taken
+    # to roll as fast as the bench measured at full lock for the throttle in effect (%, m/s), no faster
+    lock_speeds: Tuple[Tuple[float, float], ...] = ((36.0, 0.0), (50.0, 0.022), (64.0, 0.045), (82.0, 0.165),
+                                                    (86.0, 0.22), (91.0, 0.245), (100.0, 0.31))
     max_speed_mps: float = 0.40
 
 

@@ -46,6 +46,9 @@ class DarkDashDetector(LaneDetector):
         self._real: Dict[int, Tuple[float, float]] = {}   # dash centres in true metres, by id
         self._pending = 0            # consecutive frames with a chain outside the gate
         self._around = np.ones((d.ink_local_px, d.ink_local_px), np.uint8)   # neighbourhood of an ink pixel
+        self._glare = np.ones((d.glare_px, d.glare_px), np.uint8)
+        self._paint: Optional[np.ndarray] = None    # ink and dark paint (rings of signs), this frame
+        self._sign_reach = np.ones((2 * d.sign_reach_px + 1, 2 * d.sign_reach_px + 1), np.uint8)
 
     def detect(self, frame):
         self.last_mask = self.last_white = None
@@ -159,13 +162,30 @@ class DarkDashDetector(LaneDetector):
         ref = float(np.median(near[::7]))
         mat = plain & (v >= max(d.mat_min_v, d.mat_rel_v * ref))
         ink = v < d.ink_rel_v * ref
+        around = cv2.dilate(v, self._around)
         if d.pink_rel_v < d.mat_rel_v:
             # pink in shade is still mat (no floor is pink): the lens darkens the picture's edges and
             # corners.  There, ink must also be clearly darker than the mat around it, or a dim patch of
             # mat would pass for a dash (dashes: V under 0.6 of their surroundings, lens shading ~0.85)
             mat |= pink & (v >= d.pink_rel_v * ref)
-            around = cv2.dilate(v, self._around)
             ink &= ~(pink & (v > d.ink_local_rel * around))
+        # glare on glossy ink: a narrow lighter stripe inside a dash is still the dash
+        # (only a dash with such a stripe: it also takes the locally dark pixels beside it, its far
+        #  half may be lighter than ink)
+        dark = ink | ((v < d.ink_local_rel * around) & (cv2.dilate(ink.astype(np.uint8), self._glare) > 0))
+        stripe = (cv2.morphologyEx(dark.astype(np.uint8), cv2.MORPH_CLOSE, self._glare) > 0) & ~dark \
+            & (v < d.glare_rel * around) & (s <= d.glare_max_saturation) \
+            & (cv2.dilate(pink.astype(np.uint8), self._glare) > 0)       # (greyer than the pink mat beside it)
+        glare = np.zeros(ink.shape, bool)
+        if stripe.any():
+            n, parts = cv2.connectedComponents((dark | stripe).astype(np.uint8), connectivity=8)
+            keep = np.zeros(n, bool)
+            keep[parts[stripe]] = True
+            keep[0] = False
+            glare = keep[parts] & ~ink
+        ink |= glare
+        mat &= ~glare
+        self._paint = (ink | (pink & (v < d.paint_rel * around))) & self.g_valid
         return mat & self.g_valid, ink & self.g_valid
 
     def _find_dashes(self, ink: np.ndarray, mat: np.ndarray) -> List[_Dash]:
@@ -173,7 +193,7 @@ class DarkDashDetector(LaneDetector):
         lines that glare has cut into pieces)."""
         out = []
         per_px = 1.0 / (self.cam.fx * self.cam.fy * self.cam.cam_h)      # ground area of a pixel / f^3
-        for q in super()._find_dashes(ink, mat):
+        for q in super()._find_dashes(ink & ~self._signs(per_px), mat):
             cut = q.y_bottom >= self.cam.h - 2                           # partly below the image
             area = q.area_px * per_px * q.center[0] ** 3
             length = float(np.hypot(*(q.far_pt - q.near_pt)))
@@ -187,6 +207,41 @@ class DarkDashDetector(LaneDetector):
             g, l, ok = self.lens.pixel_to_ground(u, v)
             self._real = {id(q): (gi, -li) if oki else (math.inf, math.inf) for q, gi, li, oki in zip(out, g, l, ok)}
         return out
+
+    def _signs(self, per_px: float) -> np.ndarray:
+        """Paint of signs: every blob of ink or dark paint that rings in a patch of mat of a sign's
+        size.  The track never closes round so little mat, a sign's ring does (its arrow and ring
+        are no dashes)."""
+        paint = self._paint
+        if paint is None or not paint.any():
+            return np.zeros(self.g_valid.shape, bool)
+        free = np.pad(~paint, 1, constant_values=True).astype(np.uint8)  # (the frame: open mat)
+        n, labels = cv2.connectedComponents(free, connectivity=4)
+        labels = labels[1:-1, 1:-1]
+        size = np.bincount(labels.ravel(), np.where(self.g_valid, self.g_f, 0.0).ravel() ** 3 * per_px, n)
+        lo, hi = self.d.sign_hole_m2
+        holes = (size >= lo) & (size <= hi)
+        holes[:2] = False                                                # (paint itself, the open mat round the frame)
+        for i in np.flatnonzero(holes):                                  # round, as a sign's disc (a strip of mat
+            ys, xs = np.nonzero(labels == i)                             # between a border and the floor is long)
+            g = self._real_ground(xs + 0.5, ys + self.y0 + 0.5)
+            if len(g) < 3:
+                holes[i] = False
+                continue
+            (_, _), (a, b), _ = cv2.minAreaRect(g.astype(np.float32))
+            holes[i] = max(a, b) <= self.d.sign_hole_max_m and min(a, b) >= self.d.sign_hole_round * max(a, b)
+        if not holes.any():
+            return np.zeros(paint.shape, bool)
+        ring = cv2.dilate(holes[labels].astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        n, blobs = cv2.connectedComponents(paint.astype(np.uint8), connectivity=8)
+        touched = np.zeros(n, bool)
+        touched[blobs[ring & paint]] = True
+        touched[0] = False
+        for _ in range(4):                               # pieces of its handle, cut up by glare
+            near = cv2.dilate(touched[blobs].astype(np.uint8), self._sign_reach) > 0
+            touched[blobs[near & paint]] = True
+            touched[0] = False
+        return touched[blobs]
 
     def _short_enough(self, xs: np.ndarray, ys: np.ndarray) -> bool:
         """Length measured with the real lens.  Its fisheye correction shrinks what the simple

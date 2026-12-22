@@ -252,6 +252,44 @@ def test_dashes_beside_the_dim_right_edge_of_the_picture():
     assert len(LaneDetector(cfg.vision, cfg.camera).detect(frame).dashes_m) <= 1
 
 
+def test_glare_down_the_middle_of_the_dashes():
+    """Run 2026-12-22 18:28, standing still: looking down a bright hallway, the ceiling lights put a
+    lighter stripe down the middle of every glossy dash.  Each fell apart into two halves too thin for a
+    dash, nothing was found and the car never started.  The stripe is part of the dash again."""
+    frame = cv2.imread("tests/data/pink_glare_dashes.png")
+    det = detector()
+    for _ in range(config().vision.dark.gate_confirm_frames + 1):
+        est = det.detect(frame)
+    assert est.source == "dashes" and est.n_dashes >= 3
+    ahead = est.dashes_m[np.hypot(*est.dashes_m.T) < 0.4]
+    assert len(ahead) >= 3 and np.abs(ahead[:, 1]).max() < 0.03                # straight ahead of the car
+    cfg = config()
+    cfg.vision.dark.glare_rel = 0.0                                           # as before: no dash at all
+    old = LaneDetector(cfg.vision, cfg.camera)
+    for _ in range(config().vision.dark.gate_confirm_frames + 1):
+        est = old.detect(frame)
+    assert est.source != "dashes"
+
+
+@pytest.mark.parametrize("name", ["pink_sign.jpg", "pink_sign_far.jpg"])
+def test_a_painted_sign_is_no_line(name):
+    """Run 2026-12-22 18:29 at 12.6 s and 14.4 s: out of the hairpin the car faced the start sign painted
+    on the mat (a dark red ring round a light disc with a black arrow, and a handle).  Its arrow and
+    pieces of its ring were chained as dashes, a line straight across the sign, and the car was caught
+    in three-point turns there.  Paint ringing a small round patch of mat is a sign: no dashes there."""
+    frame = cv2.imread("tests/data/" + name)
+    det = detector()
+    for _ in range(config().vision.dark.gate_confirm_frames + 1):
+        est = det.detect(frame)
+    assert est.source != "dashes" and len(det._dark.last_dashes) == 0
+    cfg = config()
+    cfg.vision.dark.sign_hole_m2 = (1.0, 1.0)                                 # as before: the sign is a line
+    old = LaneDetector(cfg.vision, cfg.camera)
+    for _ in range(config().vision.dark.gate_confirm_frames + 1):
+        est = old.detect(frame)
+    assert est.source == "dashes"
+
+
 def test_mat_colours_can_be_limited_to_white():
     cfg = config()
     cfg.vision.dark.mat_colors = ("white",)
@@ -340,7 +378,7 @@ def test_few_dashes_mean_low_confidence(sim):
     est = det.detect(img)
     assert est.n_dashes == 2 and est.confidence < 0.5
     _, speed = AutonomousController().update(est, 1 / 25)
-    assert speed <= Config().controller.low_confidence_speed + 1.0
+    assert speed <= Config().controller.transition_speed + 1.0                # so little line known: no top speed
 
 
 # ------------------------------------------------------------- choosing the type

@@ -69,8 +69,9 @@ class LocalMap:
             self._drive += (drive - self._drive) * min(1.0, dt / c.speed_window_s)
             if not self.seen and self._gain is not None:
                 self.v = float(np.clip(self._gain * self._drive, c.min_speed_mps, c.max_speed_mps))
-        if not self.seen and abs(curvature) >= c.blind_turn_curvature:
-            self.v = min(self.v, c.blind_turn_mps)
+        if not self.seen and abs(curvature) >= c.blind_turn_curvature and throttle is not None:
+            x, y = zip(*c.lock_speeds)
+            self.v = max(min(self.v, float(np.interp(throttle, x, y))), c.min_speed_mps)
         # 1) expected motion since the last frame, 2) correction from the dashes seen again
         turn = self.yaw_rate * dt if self.seen else self.v * dt * curvature
         self.pos = self.pos + self.v * dt * np.array([math.cos(self.yaw + turn / 2), math.sin(self.yaw + turn / 2)])
@@ -121,11 +122,18 @@ class LocalMap:
                 self.path = self._to_map(seen)
             return chained
         matched = False
-        for _ in range(2):
+        for k in range(2):
             now = self._to_map(seen)
             gap = np.hypot(now[:, None, 0] - self.path[None, :, 0], now[:, None, 1] - self.path[None, :, 1])
             near, i = gap.argmin(1), np.arange(len(seen))
             ok = (gap[i, near] < c.match_m) & (gap.argmin(0)[near] == i)
+            if not ok.any() and k == 0 and chained and len(seen) >= 2:
+                # spinning at full lock the pose falls behind by a few cm within two frames (run 2026-12-22
+                # 20:28): a chain that is the known line shifted as a whole is still the known line
+                ok = (gap[i, near] < c.rematch_m) & (gap.argmin(0)[near] == i)
+                shift = self.path[near[ok]] - now[ok]
+                if ok.sum() < 2 or np.hypot(*(shift - shift.mean(0)).T).max() > c.match_m:
+                    ok[:] = False
             if not ok.any():
                 break
             matched = True

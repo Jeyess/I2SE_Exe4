@@ -198,11 +198,12 @@ class AutonomousController:
             return self.wheel, 0.0
         top = min(c.max_speed, c.speed_cap)
         low = min(c.mat_corner_speed, top)
+        entry = min(c.mat_entry_speed, low)
         need = max(plan.demand, abs(plan.steer))
         need = clamp((need - c.slow_steer_start) / max(c.slow_steer_full - c.slow_steer_start, 1e-6), 0.0, 1.0)
         # the same throttle gives very different speeds: ease off when the car runs faster than planned
         need = max(need, clamp((p.map.v - c.top_mps) / c.top_band_mps, 0.0, 1.0))
-        speed = top - (top - low) * need
+        speed = top - (top - entry) * need
         # short chute: no top speed before a straight, lined-up piece of line is in view; then
         # back up smoothly
         if plan.far_demand > c.exit_bend or plan.ahead_m < c.exit_clear_m or abs(plan.angle) > c.exit_angle:
@@ -214,23 +215,33 @@ class AutonomousController:
         v, push_to = p.map.v, c.scrub_speed
         self.near_time = self.near_time + dt if plan.clearance_m < c.caution_clearance_m else 0.0
         near = self.near_time > (c.caution_after_s if v < c.brisk_mps else 0.0)
+        lock = abs(plan.steer) >= c.push_steer
+        far = clamp((plan.edge_m - c.push_edge_min_m) / (c.push_edge_m - c.push_edge_min_m), 0.0, 1.0)
         if near:
-            speed = min(speed, c.caution_speed)
-            push_to = low                                     # crawling: only up to a blind turn's speed (a
-                                                              # full push while swinging wide overshot a hairpin)
+            # a painted border only: crawling at 50 % (2.5 cm/s) cost 30 % of a lap (run 2026-12-22
+            # 16:54) and 56 % at <= 64 % (run 17:51).  At full lock the floor rises with the distance
+            # to the real end of the mat; close to it the strict cap stays.
+            if lock:
+                floor = clamp((plan.edge_m - c.caution_edge_min_m) / (c.caution_edge_m - c.caution_edge_min_m),
+                              0.0, 1.0)
+                speed = min(c.caution_speed + (c.lock_caution_speed - c.caution_speed) * floor, top)
+                push_to = c.lock_push_speed
+            else:
+                speed = min(speed, c.caution_speed)
+                push_to = low                                 # (a full push while swinging wide overshot a hairpin)
         # scrub at full lock: the slower the car really rolls, the closer to scrub_speed.  A share of
         # the gap, so the throttle stays steady while the demand wobbles.  Brushing a border line it
         # only builds while the car crawls (a sudden full push broke the tyres loose, run 2026-12-22
         # 11:54).  Blind, the real speed is unknown: no push.
-        rise = seen and abs(plan.steer) >= c.push_steer and v < (c.crawl_mps if near else c.brisk_mps)
-        self.push = min(self.push + c.push_rise * dt, 1.0) if rise else max(self.push - c.push_fall * dt, 0.0)
+        rise = seen and lock and v < (c.crawl_mps if near else c.brisk_mps)
+        rate = c.push_rise + (c.lock_push_rise - c.push_rise) * far if near else c.push_rise
+        self.push = min(self.push + rate * dt, 1.0) if rise else max(self.push - c.push_fall * dt, 0.0)
         self.push = min(self.push, clamp((c.fast_mps - v) / (c.fast_mps - c.brisk_mps), 0.0, 1.0))
         # near the end of the mat a surge (tyres breaking loose, ~20 cm/s) must not reach it
-        push_to = low + (push_to - low) * clamp((plan.edge_m - c.push_edge_min_m)
-                                               / (c.push_edge_m - c.push_edge_min_m), 0.0, 1.0)
+        push_to = low + (push_to - low) * far if push_to > low else push_to
         if not seen:
             speed = min(speed, low)
-        elif est.confidence < 0.5:
+        elif est.confidence < c.mat_min_confidence:           # (on the mat the map tracks the line)
             speed = min(speed, c.low_confidence_speed)
             push_to = c.low_confidence_speed if v > c.brisk_mps else push_to
         return 50.0 + 50.0 * plan.steer, speed + self.push * max(push_to - speed, 0.0)

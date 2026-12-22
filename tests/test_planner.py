@@ -1,5 +1,7 @@
 """The car's real size: rear-axle pivot, body outline, border lines and the end of the mat."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -209,32 +211,52 @@ def test_no_push_out_of_full_lock():
 
 
 def test_border_warning_holds_a_rolling_car_and_lets_a_crawling_one_push():
-    """A border warning holds a car that rolls to caution_speed.  One that only crawls at full lock (a
-    U-turn tighter than the lane: run 2026-12-22 15:05 spent 18 s of its lap there at 45 % and 2.5 cm/s)
-    may still push, slowly and only up to mat_corner_speed: a full push while swinging wide overshot a
-    simulated hairpin."""
+    """A border warning holds a car that rolls to caution_speed.  At full lock beside a painted border
+    the floor rises with the distance to the real end of the mat (run 2026-12-22 17:51 spent 56 % of
+    its lap at <= 64 %, 2-4 cm/s), and a car that only crawls there may push, up to lock_push_speed
+    with the mat edge far away.  Close to the mat edge the strict cap and a slow push to
+    mat_corner_speed stay (a surge there would leave the mat)."""
     ctl = AutonomousController()
     c = ctl.cfg
     assert planned(ctl, 40)[-1] == pytest.approx(c.scrub_speed)
     near = planned(ctl, 25, v=0.06, clearance_m=-0.01)
-    assert near[-1] == pytest.approx(c.caution_speed)
-    crawl = planned(ctl, 40, v=0.03, clearance_m=-0.01)                       # crawling: push builds again
-    assert crawl[0] < c.caution_speed + 5.0 and crawl[-1] == pytest.approx(c.mat_corner_speed)
-    assert (np.diff(crawl) <= c.max_speed_rise * DT + 1e-6).all() and crawl[5] < c.mat_corner_speed - 5.0
+    assert near[-1] == pytest.approx(c.lock_caution_speed)                   # painted border, mat edge far away
+    edge = planned(AutonomousController(), 25, v=0.06, clearance_m=-0.01, edge_m=c.caution_edge_min_m)
+    assert edge[-1] == pytest.approx(c.caution_speed)                        # the end of the mat close by: strict
+    mid = planned(AutonomousController(), 25, v=0.06, clearance_m=-0.01,
+                  edge_m=0.5 * (c.caution_edge_min_m + c.caution_edge_m))
+    assert mid[-1] == pytest.approx(0.5 * (c.caution_speed + c.lock_caution_speed))
+    wide = planned(AutonomousController(), 25, v=0.06, clearance_m=-0.01, steer=-0.3, demand=0.3)
+    assert wide[-1] <= c.caution_speed + 1e-6                                # not at full lock: strict
+    crawl = planned(ctl, 60, v=0.03, clearance_m=-0.01)                       # crawling: push builds again
+    assert crawl[-1] == pytest.approx(c.lock_push_speed)
+    assert (np.diff(crawl) <= c.max_speed_rise * DT + 1e-6).all()
+    slow = planned(AutonomousController(), 60, v=0.03, clearance_m=-0.01, edge_m=c.push_edge_min_m)
+    assert slow[-1] <= c.mat_corner_speed + 1e-6 and slow[10] < crawl[10] - 5.0   # mat edge close: slow, capped
     after = planned(ctl, 40)                                                  # warning over: full push, gently
     assert (np.diff(after) <= c.max_speed_rise * DT + 1e-6).all() and after[-1] == pytest.approx(c.scrub_speed)
     assert planned(ctl, 3, edge_m=0.0)[-1] == 0.0                             # and the edge stops
 
 
+def test_a_two_dash_chain_on_the_mat_keeps_its_speed():
+    """On the mat the map, not the chain of this frame, tells where the line is: a chain of only 2
+    dashes (confidence 0.44) held 54 % on a straight for 2 s (run 2026-12-22 17:51)."""
+    ctl = AutonomousController()
+    est = replace(estimate(row(0.05, 0.4, 0.0)), confidence=0.44)
+    assert at_speed(ctl, 0.15, est, 25)[-1] == pytest.approx(ctl.cfg.max_speed)
+    ctl = AutonomousController(ControllerConfig(mat_min_confidence=0.5))     # the old cap, still available
+    assert at_speed(ctl, 0.15, est, 25)[-1] == pytest.approx(ctl.cfg.low_confidence_speed)
+
+
 def test_no_push_while_blind():
     """Without dashes the real speed is not measured: the push fades and the car turns no faster than
-    a blind turn (mat_corner_speed, or the slower transition_speed of a corner)."""
+    a blind turn (the corner entry speed, or the slower transition_speed of a corner)."""
     ctl = AutonomousController()
     c = ctl.cfg
     assert planned(ctl, 40)[-1] == pytest.approx(c.scrub_speed)
     ctl.planner.map.seen = False
     out = at_speed(ctl, 0.02, estimate(np.zeros((0, 2))), 40)
-    assert (np.diff(out) <= 1e-6).all() and out[-1] == pytest.approx(min(c.mat_corner_speed, c.transition_speed))
+    assert (np.diff(out) <= 1e-6).all() and out[-1] == pytest.approx(min(c.mat_entry_speed, c.transition_speed))
 
 
 def test_push_shrinks_near_the_end_of_the_mat():
@@ -261,7 +283,7 @@ def test_a_car_that_runs_away_is_slowed_down():
     ctl = AutonomousController()
     line = estimate(row(0.05, 0.4, 0.0))
     assert at_speed(ctl, 0.15, line, 25)[-1] == pytest.approx(ctl.cfg.max_speed)
-    assert at_speed(ctl, 0.40, line, 2)[-1] == pytest.approx(ctl.cfg.mat_corner_speed)
+    assert at_speed(ctl, 0.40, line, 2)[-1] == pytest.approx(ctl.cfg.mat_entry_speed)
 
 
 def test_push_against_scrub_ends_when_the_car_moves():
@@ -300,6 +322,25 @@ def test_another_line_is_ignored():
     path = ctl.planner.map.path.copy()
     ctl.update(estimate(wall(0.30)[::10]), DT)
     assert not ctl.planner.map.seen and len(ctl.planner.map.path) == len(path)
+
+
+def test_the_known_line_shifted_as_a_whole_is_still_the_known_line():
+    """Spinning at full lock, the pose fell 2-5 cm behind within two frames after the dashes came back
+    (run 2026-12-22 20:28 at 27.9 s).  They were taken for another line for 2 s and the car went on
+    round the remembered bend, past the end of the corner.  A chain shifted as a whole is matched again;
+    dashes scattered round the line, or single ones, are not."""
+    def shifted(offsets, chained=True):
+        m = LocalMap(PlannerConfig(), CAR)
+        line = row(0.06, 0.30, 0.0)
+        m.update(line, np.zeros((0, 2)), 0.0, DT)
+        m.update(line + offsets, np.zeros((0, 2)), 0.0, DT, chained=chained)
+        return m
+    m = shifted(np.array([0.0, 0.04]))                                        # 4 cm to the side, all together
+    assert m.seen and np.hypot(*(m.pos - np.zeros(2))) > 0.03                 # the pose is corrected
+    assert not shifted(np.array([0.0, 0.04]), chained=False).seen             # single finds: no
+    scattered = np.stack([np.zeros(5), [0.045, -0.045, 0.045, -0.045, 0.045]], 1)
+    assert not shifted(scattered).seen                                        # scattered: no
+    assert not shifted(np.array([0.0, 0.09])).seen                            # the next lane over: no
 
 
 def test_reset_forgets_the_map():
@@ -376,13 +417,14 @@ def test_backing_up_stops_short_of_a_mat_edge_behind():
 def test_blind_in_a_turn_the_car_is_taken_to_crawl():
     """Run 2026-12-22 15:46: the speed per throttle learnt on the way into a bend (dashes beside the lens
     edge, 13-17 cm/s measured, 3-4 cm/s real) made the blind car turn 3x too far on the map, the line
-    seemed to bend left and the wheels let go of the right lock.  Blind and turning: at most 5 cm/s."""
+    seemed to bend left and the wheels let go of the right lock.  Blind and turning: as fast as the bench
+    measured at full lock for that throttle (56 %: ~3 cm/s)."""
     cfg = PlannerConfig()
     for curvature, capped in ((5.0, True), (0.5, False)):
         m = LocalMap(cfg, VehicleConfig())
         m.v, m._gain, m._drive = 0.15, 0.006, 20.0                            # learnt: 12 cm/s at this throttle
         m.update(np.zeros((0, 2)), np.zeros((0, 2)), curvature, DT, throttle=56.0)
-        assert (m.v <= cfg.blind_turn_mps + 1e-9) == capped
+        assert (m.v <= 0.035) == capped
 
 
 def test_dead_reckoning_backwards():
