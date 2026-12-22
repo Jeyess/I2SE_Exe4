@@ -216,6 +216,9 @@ class AutonomousController:
         self.near_time = self.near_time + dt if plan.clearance_m < c.caution_clearance_m else 0.0
         near = self.near_time > (c.caution_after_s if v < c.brisk_mps else 0.0)
         lock = abs(plan.steer) >= c.push_steer
+        if seen and lock and v > c.fast_mps and plan.edge_m < c.brake_edge_m:   # loose towards the end of the mat
+            self.push = 0.0
+            return 50.0 + 50.0 * plan.steer, 0.0
         far = clamp((plan.edge_m - c.push_edge_min_m) / (c.push_edge_m - c.push_edge_min_m), 0.0, 1.0)
         if near:
             # a painted border only: crawling at 50 % (2.5 cm/s) cost 30 % of a lap (run 2026-12-22
@@ -260,27 +263,34 @@ class AutonomousController:
         return self._backing_up(dt)
 
     def _backing_up(self, dt: float) -> Tuple[float, float]:
-        """Pause (wheels to the other lock), back up, pause again (wheels to the turning lock).
+        """Pause (wheels to the other lock, or straight when that would swing the nose over the end of
+        the mat), back up, pause again (wheels to the turning lock).
         Backwards nothing is seen: the map is moved by dead reckoning at the assumed speed."""
         c, p, r = self.cfg, self.planner, self.recover
         r["t"] += dt
         side = r["side"]
+        if r["phase"] == "pause" and "back" not in r:      # chosen at once: the servo gets the whole pause
+            back = -side
+            room = p.room(float(p.vehicle.curvature(back)), c.reverse_m, backwards=True, gap=c.reverse_gap_m)
+            if room < c.reverse_min_m:                       # the nose would swing over the edge: straight back
+                back = 0
+                room = p.room(0.0, c.reverse_m, backwards=True, gap=c.reverse_gap_m)
+            r.update(back=back, room=room)
         if r["phase"] == "pause" and r["t"] > c.recover_pause_s + 1e-6:    # whole frames standing
-            room = p.room(float(p.vehicle.curvature(-side)), c.reverse_m, backwards=True, gap=c.reverse_gap_m)
-            if room < c.reverse_min_m:                       # mat edge right behind: no turn possible
+            if r["room"] < c.reverse_min_m:                  # mat edge right behind: no turn possible
                 self.recover, self.gave_up = None, True
                 return self.wheel, 0.0
-            r.update(phase="back", t=0.0, dur=min(room / c.reverse_mps, c.reverse_max_s))
+            r.update(phase="back", t=0.0, dur=min(r["room"] / c.reverse_mps, c.reverse_max_s))
         if r["phase"] == "back":
             if r["t"] <= r["dur"]:
-                p.map.coast(-c.reverse_mps * dt, float(p.vehicle.curvature(-side)))
-                return 50.0 - 50.0 * side, -c.reverse_speed
+                p.map.coast(-c.reverse_mps * dt, float(p.vehicle.curvature(r["back"])))
+                return 50.0 + 50.0 * r["back"], -c.reverse_speed
             r.update(phase="settle", t=0.0)
         if r["phase"] == "settle" and r["t"] > c.recover_pause_s + 1e-6:
             r.update(phase="forward", t=0.0, m=0.0)
             self.blind_time = self.blind_m = self.seen_time = 0.0
             return 50.0 + 50.0 * side, c.recover_speed
-        return 50.0 - 50.0 * side if r["phase"] == "pause" else 50.0 + 50.0 * side, 0.0
+        return 50.0 + 50.0 * (r["back"] if r["phase"] == "pause" else side), 0.0
 
     def _turning_forward(self, plan, seen: bool, share: float, dt: float) -> Optional[Tuple[float, float]]:
         """Forward at the turning lock after backing up; None once the dashes are back (normal driving)."""

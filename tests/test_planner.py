@@ -270,6 +270,18 @@ def test_push_shrinks_near_the_end_of_the_mat():
     assert out[2] == pytest.approx(c.mat_corner_speed)
 
 
+def test_a_car_rolling_loose_towards_the_end_of_the_mat_stops():
+    """White mat, run 2026-12-22 20:58 at 40.4-40.9 s: out of a 75 % push at right lock the tyres let go;
+    at 50-58 % and full left lock it still rolled at 15-22 cm/s with the end of the mat 2-4 cm from the
+    planned body, and its front wheels went over the edge.  Now, near full lock: a stop until it slows down."""
+    c = ControllerConfig()
+    assert planned(AutonomousController(), 3, v=0.18, edge_m=0.03)[-1] == 0.0
+    assert planned(AutonomousController(), 3, v=0.18, edge_m=0.20)[-1] > 0.0      # far from the edge
+    assert planned(AutonomousController(), 3, v=0.04, edge_m=0.03)[-1] >= c.caution_speed - 1e-6  # crawling
+    assert planned(AutonomousController(), 3, v=0.18, edge_m=0.03, steer=-0.75)[-1] == 0.0
+    assert planned(AutonomousController(), 3, v=0.18, edge_m=0.03, steer=0.0)[-1] > 0.0     # straight on
+
+
 def test_short_chute_keeps_the_transition_speed():
     ctl = AutonomousController()
     c = ctl.cfg
@@ -407,11 +419,40 @@ def test_backing_up_stops_short_of_a_mat_edge_behind():
     log = blind_until_stop(ctl, 400)
     stop = np.flatnonzero(np.diff(np.sign(log[:, 1])) < 0)[0] + 1             # first pause
     _, ctl = settle(estimate(corner(0.07, -1)))
-    blind_until_stop(ctl, stop + 1)                                           # the same, up to the pause
+    blind_until_stop(ctl, stop)                                               # the same, up to the pause
     m = ctl.planner.map
     m.edges = m._to_map(wall(-0.05) - CAR_LENS)                               # mat edge 3.5 cm behind the bumper
     m._ages["edges"] = np.tile([m._time, m._driven], (len(m.edges), 1))
     assert blind_until_stop(ctl, 40)[:, 1].min() == 0.0                       # stands, never backs into it
+
+
+def nose_edge(side=-1):
+    """Mat edge 1 cm beside the front of the car (car frame), on ``side``."""
+    o = CAR.outline()
+    x = np.arange(o[:, 0].max() - 0.03, o[:, 0].max() + 0.06, 0.005)
+    y = o[:, 1].min() - 0.01 if side < 0 else o[:, 1].max() + 0.01
+    return np.stack([x, np.full(len(x), y)], 1)
+
+
+def test_backs_up_straight_when_the_nose_would_swing_over_the_edge():
+    """Same run, 41.6 s: stopped at full left lock with the front at the left edge of the mat.  Backing up
+    at right lock swings the nose further left, so the turn was given up and the car stood for good with
+    the wheels at 100 %.  Straight back takes it away from the edge."""
+    p = PathPlanner(PlannerConfig(), CAR)
+    p.map.edges = nose_edge()
+    assert p.room(float(CAR.curvature(1)), 0.055, backwards=True, gap=0.03) < ControllerConfig().reverse_min_m
+    assert p.room(0.0, 0.055, backwards=True, gap=0.03) == 0.055
+    _, ctl = settle(estimate(corner(0.07, -1)))
+    log = blind_until_stop(ctl, 400)
+    stop = np.flatnonzero(np.diff(np.sign(log[:, 1])) < 0)[0] + 1             # first pause
+    _, ctl = settle(estimate(corner(0.07, -1)))
+    blind_until_stop(ctl, stop)                                               # up to the pause
+    m = ctl.planner.map
+    m.edges = m._to_map(nose_edge() - CAR_LENS)
+    m._ages["edges"] = np.tile([m._time, m._driven], (len(m.edges), 1))
+    log = blind_until_stop(ctl, 60)
+    back = log[log[:, 1] < 0.0]
+    assert len(back) and np.all(back[:, 0] == 50.0)                           # backs up, wheels straight
 
 
 def test_blind_in_a_turn_the_car_is_taken_to_crawl():

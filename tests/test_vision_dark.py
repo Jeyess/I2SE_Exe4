@@ -290,6 +290,17 @@ def test_a_painted_sign_is_no_line(name):
     assert est.source == "dashes"
 
 
+def test_white_mat_edge_with_grey_floor_beyond():
+    """White mat, run 2026-12-22 20:58 at 40.4 s (640x360 still): the line bends left towards the end of
+    the mat, grey floor and a cupboard beyond.  The floor (V 97-118 against the mat's ~150) is no mat:
+    the end of the mat is found 0.26 m ahead, and nothing closer."""
+    est = detector().detect(cv2.imread("tests/data/white_mat_edge.png"))
+    assert est.source == "dashes" and est.n_dashes >= 4 and est.mat_share > 0.8
+    assert est.dashes_m[-1, 1] < est.dashes_m[0, 1] - 0.1                     # bending left
+    d = np.hypot(*est.edges_m.T)
+    assert len(d) >= 10 and 0.2 < d.min() < 0.32
+
+
 def test_mat_colours_can_be_limited_to_white():
     cfg = config()
     cfg.vision.dark.mat_colors = ("white",)

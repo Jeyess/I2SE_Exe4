@@ -373,7 +373,10 @@ class PathPlanner:
         by = y[:, None] + fwd * np.sin(a)[:, None] + right * np.cos(a)[:, None]
         body = np.stack([bx.ravel(), by.ravel()], 1)
         near = np.hypot(body[:, None, 0] - edges[None, :, 0], body[:, None, 1] - edges[None, :, 1]).min(1)
-        bad = np.flatnonzero(near.reshape(len(s), -1).min(1) < gap)
+        near = near.reshape(len(s), -1).min(1)
+        # already closer than gap: any way that does not come closer still counts (away from the edge)
+        now = float(np.hypot(*(self.outline[:, None, :] - edges[None, :, :]).transpose(2, 0, 1)).min())
+        bad = np.flatnonzero(near < min(gap, now - 0.002))
         return float(s[bad[0] - 1]) if len(bad) and bad[0] > 0 else 0.0 if len(bad) else reach
 
     def _outlook(self, line: np.ndarray) -> dict:

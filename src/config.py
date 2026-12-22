@@ -300,6 +300,9 @@ class ControllerConfig:
     push_fall: float = 3.0               # share per second: gone soon after full lock or a border warning
     push_edge_m: float = 0.08            # full push only this far from the end of the mat (planned body) ...
     push_edge_min_m: float = 0.03        # ... none from here on: tyres that break loose surge to 20 cm/s
+    brake_edge_m: float = 0.05           # near full lock, rolling faster than fast_mps with the end of the mat this
+                                         # close: stop (white mat 2026-12-22 20:58: tyres loose after a 75 % push,
+                                         # 50 % at full lock still rolled at 15-22 cm/s and went over the edge)
     # Out of a corner: transition_speed until the line is known, nearly straight and lined up ahead
     transition_speed: float = 68.0       # throttle byte 0x93 (73 % left the lane in 3 of 24 simulated laps)
     exit_clear_m: float = 0.22           # dashes known at least this far ahead
