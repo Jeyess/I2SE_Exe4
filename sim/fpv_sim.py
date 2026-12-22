@@ -137,7 +137,7 @@ class FPVSimulator:
     # ---------------------------------------------------------------- control
     def set_command(self, wheel: float, speed: float) -> None:
         self.wheel = float(np.clip(wheel, 0.0, 100.0))
-        self.speed = float(np.clip(speed, 0.0, 100.0))
+        self.speed = float(np.clip(speed, -100.0, 100.0))           # negative: backwards
         self._cmd_queue.append((self.time, self.wheel))
 
     def step(self, dt: float) -> None:

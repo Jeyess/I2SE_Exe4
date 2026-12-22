@@ -43,10 +43,12 @@ class DarkDashDetector(LaneDetector):
         self._row_m = np.where(valid, f, np.inf)
         self._chain: List[_Dash] = []
         self._hidden: Set[int] = set()
+        self._real: Dict[int, Tuple[float, float]] = {}   # dash centres in true metres, by id
         self._pending = 0            # consecutive frames with a chain outside the gate
+        self._shade: Optional[np.ndarray] = None   # pink mat too dim for the dash mask (drivable)
 
     def detect(self, frame):
-        self.last_mask = self.last_white = None
+        self.last_mask = self.last_white = self._shade = None
         self.last_dashes = []
         try:
             est = self._detect(frame)
@@ -55,7 +57,7 @@ class DarkDashDetector(LaneDetector):
             est, borders, edges = self._fallback(), np.zeros((0, 2)), np.zeros((0, 2))
         if frame is None:
             return est
-        near = None if self.last_mask is None else self.last_mask[-self.cam.h // 5:]
+        near = None if self.last_mask is None else self._drivable()[-self.cam.h // 5:]
         # the chain; without one, single dashes still tell the planner where it is
         use = self._chain if est.source == "dashes" else \
             sorted((q for q in self.last_dashes if id(q) not in self._hidden), key=lambda q: float(np.hypot(*q.center)))
@@ -65,6 +67,10 @@ class DarkDashDetector(LaneDetector):
             seen = self._real_ground(*self.cam.project_ground(f, -lat))
         return replace(est, mat_share=0.0 if near is None else float(near.mean()), dashes_m=seen,
                        borders_m=borders, edges_m=edges)
+
+    def _drivable(self) -> np.ndarray:
+        """Mat the car may drive on: the dash mask's mat plus pink in shade."""
+        return self.last_mask if self._shade is None else self.last_mask | self._shade
 
     def _real_ground(self, u, v) -> np.ndarray:
         """Pixels -> (forward, right) on the mat in real metres, with the calibrated lens."""
@@ -81,7 +87,7 @@ class DarkDashDetector(LaneDetector):
         if self.last_mask is None or self.last_white is None or not self.last_mask.any():
             return np.zeros((0, 2)), np.zeros((0, 2))
         cols = np.arange(d.border_step_px // 2, self.last_mask.shape[1], d.border_step_px)
-        blocked = ~self.last_mask
+        blocked = ~self._drivable()
         for q in self.last_dashes:                                   # dashes may be driven over
             half = max(8, int(1.2 * (q.y_bottom - q.y_top + 1)))
             x = int(self.cam.cx + self.cam.fx * q.center[1] / max(q.center[0], 0.05))
@@ -130,19 +136,36 @@ class DarkDashDetector(LaneDetector):
         return min(1.0, self.d.confidence_per_dash * n_dashes)
 
     # ------------------------------------------------------------------ masks
+    def _mat_colour(self, bgr: np.ndarray, s: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Pixels whose colour may be mat: white (grey-ish, bright enough is checked later) and/or
+        pink (red the strongest channel, blue above green, clearly coloured).  Skin and wood lean
+        towards yellow (green above blue), the grey floor has hardly any colour."""
+        d = self.d
+        plain = s <= d.mat_max_saturation if "white" in d.mat_colors else np.zeros(s.shape, bool)
+        pink = np.zeros(s.shape, bool)
+        if "pink" in d.mat_colors:
+            b, g, r = (c.astype(np.int16) for c in cv2.split(bgr))
+            pink = (r >= b) & (b >= g) & ((r - g) >= d.pink_min_chroma * r)
+        return plain | pink, pink
+
     def _segment(self, roi_bgr: np.ndarray):
         """(mat, ink) masks of the ROI; None for blank frames or when there is no mat."""
         d = self.d
-        v, s = self._v_s(cv2.GaussianBlur(roi_bgr, (3, 3), 0))
+        blurred = cv2.GaussianBlur(roi_bgr, (3, 3), 0)
+        v, s = self._v_s(blurred)
         if float(v.std()) < 2.0:
             return None
-        plain = s <= d.mat_max_saturation
+        plain, pink = self._mat_colour(blurred, s)
         half = v.shape[0] // 3                                 # reference: surface near the car
         near = v[half:][(plain & (v >= d.mat_min_v))[half:]]
         if near.size < d.mat_min_share * v[half:].size:
             return np.zeros(v.shape, bool), np.zeros(v.shape, bool)
         ref = float(np.median(near[::7]))
         mat = plain & (v >= max(d.mat_min_v, d.mat_rel_v * ref)) & self.g_valid
+        # pink in shade is still mat to drive on (no floor is pink), but too dim to be the white
+        # beside a dash: dashes keep the strict mask, so a dark corner of the lens is no dash
+        if d.pink_rel_v < d.mat_rel_v:
+            self._shade = pink & (v >= d.pink_rel_v * ref) & self.g_valid & ~mat
         ink = (v < d.ink_rel_v * ref) & self.g_valid
         return mat, ink
 
@@ -158,7 +181,33 @@ class DarkDashDetector(LaneDetector):
             if cut or (area >= self.d.dash_min_area_m2 and area >= self.d.dash_min_width_m * length):
                 out.append(q)
         self._hidden = self._behind_borders(out, ink) if out else set()
+        self._real = {}
+        if out:
+            f, lat = np.array([q.center for q in out]).T
+            u, v = self.cam.project_ground(f, -lat)
+            g, l, ok = self.lens.pixel_to_ground(u, v)
+            self._real = {id(q): (gi, -li) if oki else (math.inf, math.inf) for q, gi, li, oki in zip(out, g, l, ok)}
         return out
+
+    def _short_enough(self, xs: np.ndarray, ys: np.ndarray) -> bool:
+        """Length measured with the real lens.  Its fisheye correction shrinks what the simple
+        model stretches beside the car, so a dash to the side in a tight corner is not mistaken
+        for a border line."""
+        g = self._real_ground(xs + 0.5, ys + 0.5)
+        if len(g) < 3:
+            return False
+        (_, _), (a, b), _ = cv2.minAreaRect(g.astype(np.float32))
+        return max(a, b) <= self.d.dash_max_real_m
+
+    def _linked(self, a: _Dash, b: _Dash, gap: float) -> bool:
+        """Dash centres close enough to be neighbours on the line (gap: in the simple model)."""
+        d = self.d
+        if gap < d.link_min_m:
+            return False
+        if gap <= d.link_max_m:
+            return True
+        ra, rb = self._real.get(id(a)), self._real.get(id(b))
+        return ra is not None and rb is not None and math.hypot(ra[0] - rb[0], ra[1] - rb[1]) <= d.link_max_real_m
 
     def _behind_borders(self, dashes: List[_Dash], ink: np.ndarray) -> Set[int]:
         """Dashes (their ids) seen across a border line.  They may continue a line round a corner,
@@ -218,7 +267,7 @@ class DarkDashDetector(LaneDetector):
                     continue
                 vec = cand.center - end
                 gap = math.hypot(vec[0], vec[1])
-                if not d.link_min_m <= gap <= d.link_max_m:
+                if not self._linked(chain[-1], cand, gap):
                     continue
                 cos = (vec[0] * heading[0] + vec[1] * heading[1]) / gap
                 cost = (gap * (1.0 + d.link_turn_cost * (1.0 - cos))
@@ -254,7 +303,7 @@ class DarkDashDetector(LaneDetector):
                 continue
             for b in order[i + 1:]:
                 gap = float(np.hypot(*(b.center - a.center)))
-                if not d.link_min_m <= gap <= d.link_max_m:
+                if not self._linked(a, b, gap):
                     continue
                 chain = self._fit_part(self._grow(a, b, order, off_track))
                 # many dashes, starting close to the car, continuing the recent line

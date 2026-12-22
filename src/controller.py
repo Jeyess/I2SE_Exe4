@@ -78,16 +78,22 @@ class AutonomousController:
     def reset(self) -> None:
         self.pid.reset()
         self.planner.reset()
-        self.push = 0.0              # extra throttle against tyre scrub (white mat)
+        self.push = 0.0              # 0..1: from the normal speed to scrub_speed (white mat)
+        self.near_time = 0.0         # time the body has been about to touch a border line
         self.wheel, self.speed = STOP_WHEEL, STOP_SPEED
         self.lost_time = 0.0
         self.turn_side = 0           # sharp turn under way: -1 left, +1 right, 0 none
         self.turn_age = 0.0          # time since that was last true
         self.blind_time = 0.0        # time spent in the present blind turn
+        self.blind_m = 0.0           # distance driven in it (white mat)
+        self.exit_cap = 100.0        # rises smoothly once the line ahead is clear and straight
         self.seen_time = 0.0         # time the dashes have been in view without a gap
         self.gave_up = False         # stopped; only seeing the dashes again releases it
         self.lock_time = 0.0         # time the wheels have been near full lock
         self.pace = 0.0              # recent speed command without scrub boost (how fast the car may be)
+        self.recover: Optional[dict] = None   # three-point turn under way: phase, side, time, ...
+        self.recover_count = 0       # three-point turns in this corner
+        self.recover_ok_m = 0.0      # normal driving since the last one
 
     def bend_weight(self, est: LaneEstimate) -> float:
         """0 on straights and gentle curves .. 1 for a real corner ahead."""
@@ -156,22 +162,37 @@ class AutonomousController:
     def _planned(self, est: LaneEstimate, dt: float) -> Tuple[float, float]:
         """(wheel, speed) on the white mat, from the local map and the car's real outline."""
         c, p = self.cfg, self.planner
+        if self.recover is not None and self.recover["phase"] != "forward":
+            return self._backing_up(dt)
+        was_stopped = self.gave_up
         p.map.update(est.dashes_m, est.borders_m, p.in_effect(), dt, chained=est.source == "dashes",
-                     edges=est.edges_m)
+                     edges=est.edges_m, throttle=p.throttle_in_effect())
         seen = p.map.seen
         share = 1.0 if est.mat_share is None else est.mat_share
         if seen:
             self.seen_time += dt
             self.gave_up = False
             if self.seen_time >= c.relock_s:
-                self.blind_time = 0.0
+                self.blind_time = self.blind_m = 0.0
         else:                                                 # go on along the remembered line
             self.seen_time = 0.0
             self.blind_time += dt
-            self.gave_up = self.gave_up or self.blind_time > c.blind_turn_s or share < c.edge_mat_share
+            self.blind_m += p.map.v * dt                      # a crawling car may take its time
+            self.gave_up = (self.gave_up or self.blind_m > c.blind_turn_m or self.blind_time > c.blind_max_s
+                            or share < c.edge_mat_share)
         plan = p.plan()
+        if self.recover is not None:
+            out = self._turning_forward(plan, seen, share, dt)
+            if out is not None:
+                return out
         if plan is not None and plan.edge_m < p.c.stop_gap_m:   # full lock or not, it would drop off
             self.gave_up = True
+        if seen and self.recover_count:
+            self.recover_ok_m += p.map.v * dt
+            if self.recover_ok_m > c.recover_reset_m:          # past that corner
+                self.recover_count = 0
+        if self.gave_up and not was_stopped and self._may_recover():
+            return self._start_recovery(int(math.copysign(1, self.wheel - 50.0)), dt)
         if self.gave_up or plan is None:
             self.push = 0.0
             return self.wheel, 0.0
@@ -179,21 +200,95 @@ class AutonomousController:
         low = min(c.corner_speed, top)
         need = max(plan.demand, abs(plan.steer))
         need = clamp((need - c.slow_steer_start) / max(c.slow_steer_full - c.slow_steer_start, 1e-6), 0.0, 1.0)
+        # the same throttle gives very different speeds: ease off when the car runs faster than planned
+        need = max(need, clamp((p.map.v - c.top_mps) / c.top_band_mps, 0.0, 1.0))
         speed = top - (top - low) * need
-        # scrub: push while the car crawls, let go at once when it gets going
-        v = p.map.v
-        if seen and v < c.crawl_mps:
-            self.push += c.push_rise * dt
-        elif not seen or v > c.crawl_mps:
-            self.push = min(self.push, (c.scrub_speed - low) * clamp((c.brisk_mps - v) / (c.brisk_mps - c.crawl_mps), 0.0, 1.0))
-        self.push = clamp(self.push, 0.0, max(c.scrub_speed - speed, 0.0))
-        if plan.clearance_m < c.caution_clearance_m:
+        # short chute: no top speed before a straight, lined-up piece of line is in view; then
+        # back up smoothly
+        if plan.far_demand > c.exit_bend or plan.ahead_m < c.exit_clear_m or abs(plan.angle) > c.exit_angle:
+            self.exit_cap = c.transition_speed
+        else:
+            self.exit_cap = min(self.exit_cap + c.exit_rise * dt, 100.0)
+        speed = min(speed, self.exit_cap)
+        # border: single frames do not count while the car is slow
+        v, push_to = p.map.v, c.scrub_speed
+        self.near_time = self.near_time + dt if plan.clearance_m < c.caution_clearance_m else 0.0
+        near = self.near_time > (c.caution_after_s if v < c.brisk_mps else 0.0)
+        if near:
             speed = min(speed, c.caution_speed)
+            push_to = low                                     # just enough not to strand
+        # scrub at full lock: the slower the car really rolls, the closer to scrub_speed.  A share of
+        # the gap, so the throttle stays steady while the demand wobbles.  Nothing is kept in store
+        # behind a border warning: a sudden full push broke the tyres loose (run 2026-12-22 11:54).
+        rise = seen and abs(plan.steer) >= c.push_steer and v < (c.crawl_mps if near else c.brisk_mps)
+        self.push = min(self.push + c.push_rise * dt, 1.0) if rise else max(self.push - c.push_fall * dt, 0.0)
+        self.push = min(self.push, clamp((c.fast_mps - v) / (c.fast_mps - c.brisk_mps), 0.0, 1.0))
+        # near the end of the mat a surge (tyres breaking loose, ~20 cm/s) must not reach it
+        push_to = low + (push_to - low) * clamp((plan.edge_m - c.push_edge_min_m)
+                                               / (c.push_edge_m - c.push_edge_min_m), 0.0, 1.0)
         if not seen:
             speed = min(speed, low)
         elif est.confidence < 0.5:
             speed = min(speed, c.low_confidence_speed)
-        return 50.0 + 50.0 * plan.steer, speed + self.push
+            push_to = c.low_confidence_speed if v > c.brisk_mps else push_to
+        return 50.0 + 50.0 * plan.steer, speed + self.push * max(push_to - speed, 0.0)
+
+    # ---------------------------------------------------------- three-point turn
+    def _may_recover(self) -> bool:
+        """Only a stop with the wheels at a lock (a corner too tight for the car) is worth a three-point turn."""
+        c = self.cfg
+        return c.reverse_recovery and self.recover_count < c.recover_tries and abs(self.wheel - 50.0) >= c.recover_wheel
+
+    def _start_recovery(self, side: int, dt: float) -> Tuple[float, float]:
+        self.recover_count += 1
+        self.recover_ok_m = 0.0
+        self.recover = {"phase": "pause", "side": side, "t": 0.0, "dur": 0.0, "m": 0.0}
+        self.gave_up, self.push = False, 0.0
+        return self._backing_up(dt)
+
+    def _backing_up(self, dt: float) -> Tuple[float, float]:
+        """Pause (wheels to the other lock), back up, pause again (wheels to the turning lock).
+        Backwards nothing is seen: the map is moved by dead reckoning at the assumed speed."""
+        c, p, r = self.cfg, self.planner, self.recover
+        r["t"] += dt
+        side = r["side"]
+        if r["phase"] == "pause" and r["t"] >= c.recover_pause_s:
+            room = p.room(float(p.vehicle.curvature(-side)), c.reverse_m, backwards=True, gap=c.reverse_gap_m)
+            if room < c.reverse_min_m:                       # mat edge right behind: no turn possible
+                self.recover, self.gave_up = None, True
+                return self.wheel, 0.0
+            r.update(phase="back", t=0.0, dur=min(room / c.reverse_mps, c.reverse_max_s))
+        if r["phase"] == "back":
+            if r["t"] <= r["dur"]:
+                p.map.coast(-c.reverse_mps * dt, float(p.vehicle.curvature(-side)))
+                return 50.0 - 50.0 * side, -c.reverse_speed
+            r.update(phase="settle", t=0.0)
+        if r["phase"] == "settle" and r["t"] >= c.recover_pause_s:
+            r.update(phase="forward", t=0.0, m=0.0)
+            self.blind_time = self.blind_m = self.seen_time = 0.0
+            return 50.0 + 50.0 * side, c.recover_speed
+        return 50.0 - 50.0 * side if r["phase"] == "pause" else 50.0 + 50.0 * side, 0.0
+
+    def _turning_forward(self, plan, seen: bool, share: float, dt: float) -> Optional[Tuple[float, float]]:
+        """Forward at the turning lock after backing up; None once the dashes are back (normal driving)."""
+        c, p, r = self.cfg, self.planner, self.recover
+        side = r["side"]
+        r["t"] += dt
+        r["m"] += p.map.v * dt
+        if seen and self.seen_time >= c.relock_s:
+            self.recover = None
+            self.blind_time = self.blind_m = 0.0
+            self.gave_up = False
+            return None
+        if ((plan is not None and p.lock_edge(side) < p.c.stop_gap_m) or share < c.edge_mat_share
+                or r["m"] > c.recover_forward_m or r["t"] > c.blind_max_s):
+            self.recover = None                              # mat edge again or still no dashes: once more, or stop
+            if self._may_recover():
+                return self._start_recovery(side, dt)
+            self.gave_up = True
+            return self.wheel, 0.0
+        self.gave_up = False
+        return 50.0 + 50.0 * side, c.recover_speed
 
     def update(self, est: LaneEstimate, dt: float) -> Tuple[float, float]:
         c = self.cfg
@@ -228,7 +323,7 @@ class AutonomousController:
     def _send(self, wheel: float, speed: float, dt: float) -> Tuple[float, float]:
         self._limit_wheel(wheel, dt)
         self._limit_speed(speed, dt)
-        self.planner.note_command((self.wheel - 50.0) / 50.0, dt)
+        self.planner.note_command((self.wheel - 50.0) / 50.0, dt, self.speed)
         return self.wheel, self.speed
 
     def _limit_wheel(self, target: float, dt: float) -> None:
@@ -237,6 +332,9 @@ class AutonomousController:
 
     def _limit_speed(self, speed: float, dt: float) -> None:
         c = self.cfg
+        if speed < 0.0:                                       # backing up (always from standing)
+            self.speed = -min(-speed, c.speed_cap, 100.0)
+            return
         if self.speed > 0.0:                                  # (a standing car starts at once)
             speed = min(speed, self.speed + c.max_speed_rise * max(dt, 1e-3))
         if speed > 0.0:                                       # roll or stop, nothing in between
@@ -342,14 +440,23 @@ class CarProtocol:
         return int(round(c.steering_center + u * span))
 
     def speed_to_byte(self, speed: float) -> int:
+        """Speed 0..100 forward; negative = backwards on the mirrored scale (reverse_* bytes)."""
         c = self.cfg
-        s = clamp(speed, 0.0, 100.0) / 100.0
+        s = clamp(abs(speed), 0.0, 100.0) / 100.0
         if s <= 0.0:
             return c.throttle_stop
-        delta_min = c.throttle_min_moving - c.throttle_stop
-        delta_max = c.throttle_max - c.throttle_stop
+        cap = max(c.throttle_cap - c.throttle_stop, 0)                 # --max-throttle: both ways
+        if speed > 0.0:
+            delta_min = c.throttle_min_moving - c.throttle_stop
+            delta_max = c.throttle_max - c.throttle_stop
+        else:
+            delta_min = c.throttle_stop - c.reverse_min_moving
+            delta_max = c.throttle_stop - c.reverse_max
+            cap = min(cap, delta_max)                                 # never below reverse_max
         delta = delta_min + s * (delta_max - delta_min)
-        delta = min(delta, max(c.throttle_cap - c.throttle_stop, 0))   # last line of defence
+        delta = min(delta, cap)                                       # last line of defence
+        if speed < 0.0:
+            delta = -delta
         if c.throttle_invert:
             delta = -delta
         return int(round(c.throttle_stop + delta))
@@ -476,7 +583,7 @@ class RealCarInterface(BaseCarInterface):
     def send(self, wheel: float, speed: float) -> None:
         with self._lock:
             self._wheel = clamp(wheel, 0.0, 100.0)
-            self._speed = clamp(speed, 0.0, 100.0)
+            self._speed = clamp(speed, -100.0, 100.0)               # negative: backwards (three-point turn)
             self._command_time = time.monotonic()
             w, s = self._wheel, self._speed
         self._send_raw(w, s)

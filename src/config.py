@@ -55,6 +55,8 @@ class DarkLineConfig:
     max_forward_m: float = 1.0
     dash_min_length_m: float = 0.012
     dash_max_length_m: float = 0.085      # real dashes ~0.035 m; longer = border line
+    dash_max_real_m: float = 0.07         # true metres (lens below): the simple model above stretches
+                                          # dashes beside the car, so a pink-mat corner dash (5-6 cm) still passes
     dash_max_thickness_m: float = 0.045
     dash_min_aspect: float = 1.0          # hand-drawn dashes are nearly square
     dash_min_fill: float = 0.45
@@ -75,13 +77,19 @@ class DarkLineConfig:
     # Mat and ink thresholds
     mat_min_v: int = 120                  # darker than this is never mat (floor <= 116)
     mat_rel_v: float = 0.78               # mat: V above this share of the median mat brightness
-    mat_max_saturation: int = 70          # pink mat, wood and skin are more colourful
+    mat_colors: tuple = ("white", "pink")  # mat surfaces accepted (the floor is darker and grey)
+    mat_max_saturation: int = 70          # white mat: wood and skin are more colourful
+    pink_min_chroma: float = 0.20         # pink mat: red strongest, blue above green, (R - G) / R at least this
+    pink_rel_v: float = 0.65              # pink mat: this share of its brightness is enough (no floor is pink); the
+                                          # car's corner of the picture is dim and purple (run 2026-12-22 14:47)
     mat_min_share: float = 0.10           # less mat than this in the lower image: no estimate
     ink_rel_v: float = 0.72               # ink: V below this share of the median mat brightness
 
     # Dash chain (distances between dash centres; the real spacing is ~0.075 m)
     link_min_m: float = 0.03
     link_max_m: float = 0.15              # bridges one missed dash; longer links reached border stubs
+    link_max_real_m: float = 0.10         # ... or this in true metres: corner dashes beside the car on the pink
+                                          # mat are 8-9 cm apart (0.17 above), border stubs 12 cm
     link_max_turn_deg: float = 55.0
     link_turn_cost: float = 3.0           # prefers going straight on over a nearer blob to the side
     link_track_cost: float = 1.0          # prefers dashes near the recently tracked line
@@ -223,7 +231,7 @@ class ControllerConfig:
     turn_in_full: float = 0.9            # ... and is complete here (1.0 = last possible moment)
     # Command-to-motion delay is ~0.45 s: at speed, treat the bend as this much closer than it looks.
     turn_in_lead_m: float = 0.20         # at lead_speed; shrinks to 0 at corner_speed
-    lead_speed: float = 64.0
+    lead_speed: float = 73.0           # = max_speed
     # Only the first part of a corner is visible from afar (90 deg looks like 40-55).  A clear bend
     # is therefore taken to be at least this sharp (0 = believe what is visible).
     min_corner_rad: float = 1.57
@@ -235,20 +243,34 @@ class ControllerConfig:
 
     # Dynamic speed (percent): from the straight-line speed (max_speed or speed_cap, whichever
     # is lower) down to corner_speed as a bend comes into view or the steering demand rises.
-    max_speed: float = 64.0              # throttle byte 0x92; at 73 % the car reached 0.45 m/s and overran a corner
-    corner_speed: float = 50.0           # throttle byte 0x8F; also the speed of a blind turn
+    max_speed: float = 73.0              # throttle byte 0x94; reached 0.45 m/s once, see top_mps
+    corner_speed: float = 55.0           # throttle byte 0x90; also the speed of a blind turn
     # Tyre scrub: at full lock 54 % turns the car only ~9 deg/s.  Once the entry momentum is gone
     # (the wheels have been near full lock for scrub_delay_s), push harder until they straighten.
-    scrub_speed: float = 68.0            # throttle byte 0x93; may exceed max_speed, never speed_cap
+    scrub_speed: float = 75.0            # throttle byte 0x94; may exceed max_speed, never speed_cap
     scrub_wheel: float = 35.0            # "near full lock": wheel this far from centre (<15 % / >85 %)
     scrub_delay_s: float = 0.6
-    # Same push on the white mat, where the real speed is measured from the dashes: only while the
-    # car crawls, and gone as soon as it moves (68 % that broke the scrub loose ran it off the mat).
-    crawl_mps: float = 0.045             # slower than this: push up to scrub_speed ...
-    brisk_mps: float = 0.08              # ... and none from here on
-    push_rise: float = 25.0              # %/s
+    # Same push on the white mat, by the real speed measured from the dashes.
+    brisk_mps: float = 0.08              # slower than this: go to scrub_speed and stay there ...
+    fast_mps: float = 0.11               # ... none from here on (a car that broke loose left the mat)
+    crawl_mps: float = 0.025             # near a border: only below this, and only up to corner_speed
+    top_mps: float = 0.20                # faster than this on a straight: ease off, down to corner_speed
+    top_band_mps: float = 0.06           # ... when it is this much faster
+    push_rise: float = 1.1               # share per second
     caution_speed: float = 45.0          # throttle byte 0x8E, body about to touch a border line
-    caution_clearance_m: float = 0.005
+    caution_clearance_m: float = 0.002   # planned body touches a border (0) or leaves the lane; not mere
+                                         # closeness: a tight U-turn of the mat leaves only ~1 cm anyway
+    caution_after_s: float = 0.10        # ... for this long (at once when faster than brisk_mps)
+    push_steer: float = 0.5              # push only with the wheels at least this far towards full lock (share)
+    push_fall: float = 3.0               # share per second: gone soon after full lock or a border warning
+    push_edge_m: float = 0.08            # full push only this far from the end of the mat (planned body) ...
+    push_edge_min_m: float = 0.03        # ... none from here on: tyres that break loose surge to 20 cm/s
+    # Out of a corner: transition_speed until the line is known, nearly straight and lined up ahead
+    transition_speed: float = 59.0       # throttle byte 0x91
+    exit_clear_m: float = 0.22           # dashes known at least this far ahead
+    exit_bend: float = 0.3               # sharpest bend within planner.exit_ahead_m, share of full lock
+    exit_angle: float = 0.25             # rad between car and line
+    exit_rise: float = 25.0              # %/s from transition_speed up, once all that holds
     min_rolling_speed: float = 36.5      # 0x8C: with the wheels at full lock the car stalls below this
     slow_steer_start: float = 0.5        # steering demand (0..1) where slowing starts ...
     slow_steer_full: float = 0.95        # ... and where corner_speed is reached
@@ -261,7 +283,9 @@ class ControllerConfig:
 
     # Blind corner: in a sharp turn the dashes leave the frame sideways before the next straight
     # swings into view.  Keep turning at corner_speed until they are back, or stop.
-    blind_turn_s: float = 3.5            # longest blind turn, counted from the last frame with dashes
+    blind_turn_m: float = 0.15           # longest blind turn (distance driven), from the last frame with dashes ...
+    blind_max_s: float = 8.0             # ... and in time
+    blind_turn_s: float = 3.5            # longest blind turn on asphalt
     #                                      (2 s ended a live run half-way, still turning on the mat)
     blind_wheel: float = 30.0            # committed to a turn: wheel this far from centre (<20 % / >80 %)
     blind_memory_s: float = 0.3          # ... within this time before the dashes were lost
@@ -269,6 +293,24 @@ class ControllerConfig:
     relock_s: float = 0.2                # dashes back for this long -> the next blind turn gets full time
     min_mat_share: float = 0.15          # less white mat than this just ahead: off the mat -> stop
     edge_mat_share: float = 0.50         # same while no dash is seen (>= 0.7 on a whole real lap)
+
+    # Three-point turn (mat): a stop at the mat's edge or at the end of a blind turn while the wheels
+    # are at a lock becomes pause, back up at the opposite lock, pause, forward at the turning lock
+    # until the dashes are back.  Corners the car can drive never get here, so they cost nothing.
+    reverse_recovery: bool = True        # off: such a stop stays a stop
+    recover_wheel: float = 25.0          # turning: wheel at least this far from centre (<=25 % / >=75 %); the right
+                                          # side has planner steps at 79.9 % and 89.9 % (run 2026-12-22 14:47)
+    recover_tries: int = 3               # three-point turns per corner, then a real stop
+    recover_reset_m: float = 0.15        # tries count again from 0 after this much normal driving
+    recover_pause_s: float = 0.3         # standing still before and after backing up (servo moves meanwhile)
+    reverse_speed: float = 66.7          # backwards, same scale as forward: 66.7 % -> 0x6E (floor check 2026-12-22)
+    reverse_mps: float = 0.023           # real backing speed at full lock on the pink mat (0x6E: 2.3 cm in 1 s)
+    reverse_m: float = 0.055             # back up this far (~23 degrees at right lock), less if a mat edge is behind ...
+    reverse_min_m: float = 0.02          # ... not at all if less room than this
+    reverse_max_s: float = 2.5           # ... and never longer than this (0.055 m at 0.023 m/s: 2.4 s)
+    reverse_gap_m: float = 0.03          # body keeps this far from a remembered mat edge while backing
+    recover_speed: float = 55.0          # forward at the turning lock afterwards
+    recover_forward_m: float = 0.20      # ... at most this far (or blind_max_s) before the dashes are back
 
 
 @dataclass
@@ -283,7 +325,7 @@ class VehicleConfig:
     axle_to_camera_m: float = 0.048      # the car turns about its rear axle, this far behind the lens
     rear_overhang_m: float = 0.015       # rear bumper behind the rear axle
     buffer_m: float = 0.030              # wanted distance between the body and a border line
-    left_lock_curvature: float = 4.8     # 1/m at wheel 0 %
+    left_lock_curvature: float = 5.9     # 1/m at wheel 0 % (0x30): 15-17 cm radius, overhead video 2026-12-22
     right_lock_curvature: float = 7.4    # 1/m at wheel 100 %
 
     def outline(self) -> np.ndarray:
@@ -317,6 +359,7 @@ class PlannerConfig:
     change_weight: float = 0.02          # calm steering
     softness: float = 0.01               # blends nearly equal paths (no jumps between candidates)
     brake_ahead_m: float = 0.30          # line watched for corners
+    brake_ahead_s: float = 0.9           # plus the way covered in this time beyond 0.15 m/s (delay + coasting)
 
     # Local map and measured motion
     cell_m: float = 0.005
@@ -327,8 +370,15 @@ class PlannerConfig:
     relock_s: float = 2.0                # a line that does not continue the known one is ignored this long
     border_range_m: float = 0.25
     memory_s: float = 3.0                # border and edge points are forgotten after this time
-    extend_m: float = 0.25               # the line goes on straight beyond the last dash
+    memory_m: float = 0.10               # ... or this much driving, whichever is longer
+    extend_m: float = 0.25               # the line goes on beyond the last dash ...
+    bend_window_m: float = 0.08          # ... with the bend of its last this many metres
+    max_bend: float = 8.0                # 1/m, at most
+    centre_from_borders: bool = True     # without dashes the lane centre is also half a lane from a border
+    exit_ahead_m: float = 0.22           # out of a corner: the line must be nearly straight this far ...
+    align_at_m: float = 0.10             # (angle between car and line measured here)
     speed_window_s: float = 0.32
+    standstill_speed: float = 36.0       # above this throttle the real speed grows about linearly
     min_speed_mps: float = 0.02
     max_speed_mps: float = 0.40
 
@@ -365,16 +415,16 @@ class CarConfig:
     checksum_input_offsets: tuple = (9, 10, 11)
 
     steering_center: int = 0x80
-    steering_min: int = 0x40             # full lock at wheel = 0 (left)
+    steering_min: int = 0x30             # full lock at wheel = 0 (left); bench: 0x28 and 0x20 turn no further
     steering_max: int = 0xC0             # full lock at wheel = 100 (right)
     # Turning ability at full lock, 1/m in units where the lane is 0.30 m wide (real radius ~1.2 lane
     # widths, plausible 2.0 .. 3.5 from the live runs).  Best estimate 2.7; assuming a bit
     # less makes the car turn in earlier, which costs little if it turns better than that.
     full_lock_curvature: float = 4.0
     # Correction for a car that pulls to one side, in wheel % (negative = left), applied only when
-    # the UDP packet is built: wheel 50 % is sent as 50 + steer_trim (-6 -> 0x78), while 0 % and
+    # the UDP packet is built: wheel 50 % is sent as 50 + steer_trim (-5 -> 0x78), while 0 % and
     # 100 % still reach full lock.  HUD and CSV show the wheel before this correction.
-    steer_trim: float = -6.0             # needed 42-44 % to go straight on 2026-12-21
+    steer_trim: float = -5.0             # straight ahead stays 0x78 (was -6 with steering_min 0x40)
     steering_invert: bool = False        # flip if the car steers the wrong way
 
     throttle_stop: int = 0x80
@@ -382,6 +432,11 @@ class CarConfig:
     throttle_max: int = 0x9A             # byte sent at speed = 100 (raise carefully!)
     throttle_invert: bool = False        # flip if "forward" drives backward
     throttle_cap: int = 0xFF             # never send more than this (0xFF = no cap); CLI: --max-throttle
+    # Backwards (negative speed, three-point turns only): 0x7A .. 0x68.  Bench 2026-12-22, wheels up:
+    # 0x7C nothing, 0x7A..0x72 smooth.  On the pink mat at full right lock for 1 s: 0x76 0 cm, 0x72 1.7,
+    # 0x70 1.9, 0x6E 2.3, 0x6C 2.2 cm (all ~7 degrees of yaw): 0x6E is used (controller.reverse_speed).
+    reverse_min_moving: int = 0x7A       # byte at the smallest reverse speed (closest to 0x80 that spins the wheels)
+    reverse_max: int = 0x68              # byte at reverse speed 100, and the hard limit backwards (mirror of 0x98)
 
     heartbeat_hz: float = 20.0
     stop_repeats: int = 10

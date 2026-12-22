@@ -5,11 +5,12 @@ import pytest
 
 from src.config import ControllerConfig, PlannerConfig, VehicleConfig
 from src.controller import AutonomousController
-from src.planner import LocalMap, PathPlanner
+from src.planner import LocalMap, PathPlanner, Plan
 from src.vision import LaneEstimate
 
 DT = 1 / 25
 CAR = VehicleConfig()
+CAR_LENS = np.array([CAR.axle_to_camera_m, 0.0])
 
 
 def row(x0, x1, y, step=0.05):
@@ -36,10 +37,10 @@ def estimate(dashes, borders=np.zeros((0, 2)), edges=np.zeros((0, 2)), mat_share
                         mat_share=mat_share, dashes_m=dashes, borders_m=borders, edges_m=edges)
 
 
-def settle(est, n=15):
+def settle(est, n=15, **cfg):
     """(wheel, speed) and controller after ``n`` equal frames.  No scrub push: the picture stands
     still, which would look like a stuck car."""
-    ctl = AutonomousController(ControllerConfig(scrub_speed=0.0))
+    ctl = AutonomousController(ControllerConfig(**dict(dict(scrub_speed=0.0), **cfg)))
     for _ in range(n):
         out = ctl.update(est, DT)
     return out, ctl
@@ -149,22 +150,130 @@ def test_one_wrong_frame_does_not_make_an_edge():
 
 
 def test_blind_drive_follows_the_remembered_line_and_ends():
-    _, ctl = settle(estimate(corner(0.07, 1)))
-    speeds = [ctl.update(estimate(np.zeros((0, 2))), DT) for _ in range(120)]
+    _, ctl = settle(estimate(corner(0.07, 1)), reverse_recovery=False)        # (a three-point turn would follow)
+    speeds = [ctl.update(estimate(np.zeros((0, 2))), DT) for _ in range(250)]
     assert speeds[10][0] > 60.0 and 0.0 < speeds[10][1] <= ctl.cfg.corner_speed
     assert speeds[-1][1] == 0.0                                               # not for ever
-    _, ctl = settle(estimate(corner(0.10, 1)))
+    _, ctl = settle(estimate(corner(0.10, 1)), reverse_recovery=False)
     assert ctl.update(estimate(np.zeros((0, 2)), mat_share=0.4), DT)[1] == 0.0    # less mat ahead: at once
+
+
+def test_blind_limit_counts_distance_for_a_crawling_car():
+    """Run 2026-12-22 12:24: 3.5 s without dashes at 2 cm/s (7 cm) ended in a needless stop."""
+    c = ControllerConfig()
+    for v, still_going in ((0.02, True), (0.08, False)):
+        _, ctl = settle(estimate(corner(0.07, 1)), reverse_recovery=False)
+        for _ in range(int(4.0 / DT)):
+            ctl.planner.map.v = v
+            ctl.planner.map._drive, ctl.planner.map._gain = 0.0, None        # keep v as set
+            _, speed = ctl.update(estimate(np.zeros((0, 2))), DT)
+        assert (speed > 0.0) == still_going, v
+        assert c.blind_max_s < 10.0
+
+
+def at_speed(ctl, v, est, n=1):
+    """Speeds of ``n`` frames with the measured speed held at ``v`` (m/s)."""
+    out = []
+    for _ in range(n):
+        ctl.planner.map.v = v
+        ctl.planner.map._poses.clear()                                        # keeps the speed set above
+        out.append(ctl.update(est, DT)[1])
+    return np.array(out)
+
+
+def planned(ctl, n=1, v=0.04, **plan):
+    """Speeds of ``n`` frames in which the planner answers ``plan`` (default: in a U-turn at full lock,
+    clear of the borders) and the car really rolls at ``v`` m/s."""
+    base = dict(steer=-1.0, clearance_m=0.03, edge_m=1.0, demand=1.0, far_demand=1.0, ahead_m=0.3, angle=-0.3)
+    ctl.planner.plan = lambda: Plan(**dict(base, **plan))
+    return at_speed(ctl, v, estimate(row(0.05, 0.2, 0.0)), n)
+
+
+def test_throttle_is_steady_in_a_slow_turn():
+    """4-6 cm/s at full lock is as fast as the scrubbing tyres allow: no pulsing at such speeds."""
+    ctl = AutonomousController()
+    planned(ctl, 40)
+    speeds = np.concatenate([planned(ctl, v=v, steer=s, demand=d) for v, s, d in
+                             zip(np.tile([0.035, 0.06, 0.045, 0.07], 8), np.tile([-1.0, -0.8, -0.9], 11),
+                                 np.tile([1.0, 0.8, 0.9, 0.95], 8))])
+    assert speeds == pytest.approx(ctl.cfg.scrub_speed)
+
+
+def test_no_push_out_of_full_lock():
+    """Out of a turn the car is still slow, but a push there launched it into the next corner."""
+    ctl = AutonomousController()
+    planned(ctl, 40)
+    exit_ = planned(ctl, 25, steer=-0.3, demand=0.3, far_demand=0.3, ahead_m=0.4, angle=0.0)
+    assert exit_[-1] == pytest.approx(ctl.cfg.max_speed)                      # gone, back to the plain speed
+    assert (exit_ <= ctl.cfg.scrub_speed).all() and exit_[8] < exit_[0]
+
+
+def test_border_warning_overrides_the_push_and_keeps_none_in_store():
+    ctl = AutonomousController()
+    c = ctl.cfg
+    assert planned(ctl, 40)[-1] == pytest.approx(c.scrub_speed)
+    near = planned(ctl, 25, clearance_m=-0.01)
+    assert near[-1] == pytest.approx(c.caution_speed)
+    after = planned(ctl, 25)                                                  # warning over: no sudden full push
+    assert after[0] < c.corner_speed + 5.0 and after[-1] == pytest.approx(c.scrub_speed)
+    assert (np.diff(after) <= c.max_speed_rise * DT + 1e-6).all() and after[10] < c.scrub_speed - 5.0
+    assert planned(ctl, 3, edge_m=0.0)[-1] == 0.0                             # and the edge stops
+
+
+def test_push_shrinks_near_the_end_of_the_mat():
+    """Run 2026-12-22 11:54: a full push 6.5 cm from the mat edge broke the tyres loose."""
+    out = []
+    for edge in (0.20, 0.065, 0.02):
+        ctl = AutonomousController()
+        out.append(planned(ctl, 40, edge_m=edge)[-1])
+    c = ControllerConfig()
+    assert out[0] == pytest.approx(c.scrub_speed) and c.corner_speed < out[1] < c.scrub_speed - 5.0
+    assert out[2] == pytest.approx(c.corner_speed)
+
+
+def test_short_chute_keeps_the_transition_speed():
+    ctl = AutonomousController()
+    c = ctl.cfg
+    clear = dict(steer=0.0, demand=0.0, far_demand=0.0, ahead_m=0.45, angle=0.0)
+    assert planned(ctl, 25, v=0.1, **clear)[-1] == pytest.approx(c.max_speed)
+    for other in (dict(far_demand=0.8), dict(ahead_m=0.2), dict(angle=0.35)):   # bend, short view, not lined up
+        assert planned(ctl, 3, v=0.1, **dict(clear, **other))[-1] == pytest.approx(c.transition_speed)
+
+
+def test_a_car_that_runs_away_is_slowed_down():
+    ctl = AutonomousController()
+    line = estimate(row(0.05, 0.4, 0.0))
+    assert at_speed(ctl, 0.15, line, 25)[-1] == pytest.approx(ctl.cfg.max_speed)
+    assert at_speed(ctl, 0.40, line, 2)[-1] == pytest.approx(ctl.cfg.corner_speed)
 
 
 def test_push_against_scrub_ends_when_the_car_moves():
     ctl = AutonomousController()
-    for _ in range(60):                                                       # stuck in a corner
-        _, stuck = ctl.update(estimate(corner(0.08, 1)), DT)
+    stuck = planned(ctl, 60, v=0.02)[-1]                                      # stuck in a corner
     assert stuck > ctl.cfg.corner_speed + 5.0
-    ctl.planner.map.v = 0.12
-    ctl.planner.map._poses.clear()                                            # keeps the speed set above
-    assert ctl.update(estimate(corner(0.08, 1)), DT)[1] <= ctl.cfg.corner_speed + 0.5
+    assert planned(ctl, 1, v=0.12)[-1] <= ctl.cfg.corner_speed + 0.5
+
+
+def test_line_keeps_its_bend_beyond_the_last_dash():
+    """Dashes that leave the picture on the way into a corner: the line goes on curving."""
+    m = LocalMap(PlannerConfig(), CAR)
+    m.update(corner(0.05, 1, radius=0.15)[:4], np.zeros((0, 2)), 0.0, DT)      # cut in the bend
+    known, line = m.to_car(m.path), m.line()
+    end = line[-1]
+    assert end[1] > known[-1, 1] + 0.15                                       # well to the right ...
+    straight = known[-1] + 0.25 * (known[-1] - known[-3]) / np.hypot(*(known[-1] - known[-3]))
+    assert end[1] > straight[1] + 0.05                                        # ... more than straight on
+
+
+def test_without_dashes_a_border_line_shows_the_lane():
+    """Half a lane from the visible border line counts as the centre while no dash is seen."""
+    p = PathPlanner(PlannerConfig(), CAR)
+    line = row(0.0, 0.4, 0.0)
+    border = row(0.0, 0.4, 0.065 + 0.04, 0.005)                               # border 4 cm further right than expected
+    off, _, _ = p._grids(line, border, blind=False)
+    off_blind, _, _ = p._grids(line, border, blind=True)
+    at = np.array([0.2]), np.array([0.04])                                    # 4 cm right of the old line
+    assert p._look_up(off_blind, *at)[0] < 0.005 < p._look_up(off, *at)[0]
 
 
 # ------------------------------------------------------------------ robustness
@@ -180,3 +289,85 @@ def test_reset_forgets_the_map():
     _, ctl = settle(estimate(corner(0.10, 1)))
     ctl.reset()
     assert len(ctl.planner.map.path) == 0 and ctl.speed == 0.0
+
+
+# ---------------------------------------------------------- three-point turn
+def blind_until_stop(ctl, n=250, **kw):
+    """(wheel, speed) of up to ``n`` frames without dashes, the car crawling at 4 cm/s."""
+    out = []
+    for _ in range(n):
+        ctl.planner.map.v = 0.04
+        ctl.planner.map._drive, ctl.planner.map._gain = 0.0, None
+        out.append(ctl.update(estimate(np.zeros((0, 2)), **kw), DT))
+    return np.array(out)
+
+
+def phases(log):
+    """Runs of equal sign of the speed: [(sign, frames), ...]."""
+    sign = np.sign(log[:, 1]).astype(int)
+    cut = np.flatnonzero(np.diff(sign)) + 1
+    return [(int(p[0]), len(p)) for p in np.split(sign, cut)]
+
+
+def test_three_point_turn_when_a_blind_turn_at_full_lock_ends():
+    """Run 2026-12-22 13:42: in the pink mat's hairpin the dashes stayed out of view at full left lock
+    and the car stopped.  Now: stand, back up at the other lock, stand, forward at the turning lock."""
+    _, ctl = settle(estimate(corner(0.07, -1)))
+    log = blind_until_stop(ctl, 900)
+    c = ctl.cfg
+    first = np.flatnonzero(log[:, 1] < 0.0)[0]
+    assert np.all(log[first - 6:first, 1] == 0.0)                             # a pause first ...
+    assert log[first, 0] == 100.0 and log[first, 1] == -c.reverse_speed      # ... then back at full right
+    assert all(0.5 < n * DT <= c.reverse_max_s + DT for sgn, n in phases(log) if sgn < 0)
+    back = np.flatnonzero(log[:, 1] < 0.0)
+    after = log[back[0]:][np.flatnonzero(log[back[0]:, 1] >= 0.0)[0]:]
+    assert after[0, 1] == 0.0 and after[:, 1].max() > 0.0                    # pause, then forward ...
+    assert after[after[:, 1] > 0.0][0, 0] == 0.0                              # ... at full left lock
+    # bounded: three tries, then it stands for good
+    assert sum(1 for sgn, _ in phases(log) if sgn < 0) == c.recover_tries
+    assert np.all(log[-20:, 1] == 0.0)
+
+
+def test_no_three_point_turn_on_a_straight_stop_or_when_switched_off():
+    _, ctl = settle(estimate(row(0.05, 0.4, 0.0)))                           # dashes lost going straight on
+    assert blind_until_stop(ctl)[:, 1].min() == 0.0
+    _, ctl = settle(estimate(corner(0.07, -1)), reverse_recovery=False)
+    assert blind_until_stop(ctl, 400)[:, 1].min() == 0.0
+
+
+def test_backing_up_stops_short_of_a_mat_edge_behind():
+    """Edges remembered behind the car shorten the way back; right behind it, no turn at all."""
+    p = PathPlanner(PlannerConfig(), CAR)
+    assert p.room(7.4, 0.07, backwards=True, gap=0.03) == 0.07                # nothing known: full way
+    p.map.edges = wall(-0.12)
+    room = p.room(7.4, 0.07, backwards=True, gap=0.03)
+    assert 0.0 < room < 0.07
+    p.map.edges = wall(-0.05)
+    assert p.room(7.4, 0.07, backwards=True, gap=0.03) == 0.0
+    _, ctl = settle(estimate(corner(0.07, -1)))
+    log = blind_until_stop(ctl, 400)
+    stop = np.flatnonzero(np.diff(np.sign(log[:, 1])) < 0)[0] + 1             # first pause
+    _, ctl = settle(estimate(corner(0.07, -1)))
+    blind_until_stop(ctl, stop + 1)                                           # the same, up to the pause
+    m = ctl.planner.map
+    m.edges = m._to_map(wall(-0.05) - CAR_LENS)                               # mat edge 3.5 cm behind the bumper
+    m._ages["edges"] = np.tile([m._time, m._driven], (len(m.edges), 1))
+    assert blind_until_stop(ctl, 40)[:, 1].min() == 0.0                       # stands, never backs into it
+
+
+def test_dead_reckoning_backwards():
+    m = LocalMap(PlannerConfig(), CAR)
+    m.coast(-0.05, 0.0)
+    assert m.pos == pytest.approx([-0.05, 0.0])
+    m.coast(-0.05, 7.4)                                                       # backwards at right lock:
+    assert m.yaw == pytest.approx(-0.37) and m.pos[1] > 0.0                   # nose turns left, rear goes right
+
+
+def test_three_point_turn_also_from_the_right_sides_planner_steps():
+    """Run 2026-12-22 14:47: the right side's planner steps give wheel 79.9 % and 89.9 %; the stop came
+    at 79.9 %, 0.1 short of the old 80 % trigger, and stayed a stop."""
+    ctl = AutonomousController()
+    for wheel, turn in ((79.9, True), (20.1, True), (75.0, True), (74.0, False), (50.0, False)):
+        ctl.wheel = wheel
+        assert ctl._may_recover() == turn, wheel
+    assert ControllerConfig().recover_wheel == 25.0

@@ -30,6 +30,10 @@ STEERING_STEPS = (("Center", 0x80, 1.0),
                   ("Gentle LEFT", 0x60, 1.0), ("Gentle RIGHT", 0xA0, 1.0),
                   ("FULL LEFT", 0x40, 0.8), ("FULL RIGHT", 0xC0, 0.8))
 MORE_LEFT_STEPS = (0x40, 0x38, 0x30, 0x28, 0x20)   # below 0x40 the starter never goes: servo only, motor off
+REVERSE_STEPS = (0x7C, 0x7A, 0x78, 0x76, 0x74, 0x72)  # backwards, wheels off the ground
+FLOOR_REVERSE_STEPS = (0x72, 0x70, 0x6E, 0x6C)       # backwards on the mat at full right lock (0x76 did not move it)
+FLOOR_REVERSE_S = 1.0
+SWITCH_PAUSE_S = 0.3            # stop packets between forward and backward, as in a three-point turn
 FAILSAFE_DRIVE_S = 1.0
 FAILSAFE_MAX_SILENCE_S = 5.0    # then we stop the car ourselves
 
@@ -211,9 +215,54 @@ def more_left(b: Bench) -> None:
             b.stop()
 
 
+def reverse_sweep(b: Bench) -> None:
+    print("  Bytes below 0x80 should drive BACKWARDS (three-point turns). Wheels off the ground:\n"
+          "  note the byte closest to 0x80 that still turns the wheels backwards.\n"
+          "  If any value turns them FORWARD, press q: throttle_invert or the protocol is not as expected.")
+    for value in REVERSE_STEPS:
+        if confirm(f"MOTOR BACKWARDS: throttle=0x{value:02X}, steer=0x80 for {THROTTLE_S} s, "
+                   f"then stop packets for {STOP_S} s."):
+            b.drive(CENTER, value, THROTTLE_S)
+            b.stop()
+    value = 0x76
+    if confirm(f"SWITCH: forward 0x8E for 0.6 s, stop packets {SWITCH_PAUSE_S} s, then backwards 0x{value:02X} "
+               f"at full right (steer=0xC0) for 1.0 s. The wheels must turn backwards after the short pause\n"
+               f"        (some speed controllers brake first and need a second command to reverse)."):
+        b.drive(CENTER, 0x8E, 0.6)
+        b.drive(CENTER, STOP, SWITCH_PAUSE_S)
+        b.drive(0xC0, value, 1.0)
+        b.stop()
+    floor_reverse(b)
+
+
+def reverse_speed_for(value: int) -> float:
+    """The controller's reverse_speed (%) that sends ``value``, with the configured reverse bytes."""
+    c = CarConfig()
+    low, high = c.throttle_stop - c.reverse_min_moving, c.throttle_stop - c.reverse_max
+    return 100.0 * (c.throttle_stop - value - low) / (high - low)
+
+
+def floor_reverse(b: Bench) -> None:
+    print("\n  ON THE MAT now, at least 15 cm clear behind the car, wheels straight on the ground. Mark where the\n"
+          "  rear bumper is before each step, measure how far it rolled back, and put the car back.\n"
+          "  Wanted: the byte closest to 0x80 that rolls it back cleanly ~5-8 cm in 1 s. Press e to stop early.")
+    for value in FLOOR_REVERSE_STEPS:
+        if value < CarConfig().reverse_max:
+            print(f"  0x{value:02X} is below car.reverse_max (0x{CarConfig().reverse_max:02X}); not sent.")
+            continue
+        if confirm(f"FLOOR BACKWARDS: steer=0xC0 (full right), throttle=0x{value:02X} for {FLOOR_REVERSE_S} s, "
+                   f"then stop packets for {STOP_S} s.\n        (= controller.reverse_speed "
+                   f"{reverse_speed_for(value):.1f} %)"):
+            b.drive(0xC0, STOP, 0.3)                 # wheels to full lock first, standing
+            b.drive(0xC0, value, FLOOR_REVERSE_S)
+            b.stop()
+    print("  Put the chosen byte's speed and the distance (m) per second in my.json, e.g. for 0x6E and 6 cm:\n"
+          f'  {{"controller": {{"reverse_speed": {reverse_speed_for(0x6E):.1f}, "reverse_mps": 0.06}}}}')
+
+
 SECTIONS = (("1. Stop check", stop_check), ("2. Steering", steering),
             ("3. Throttle sweep", throttle_sweep), ("4. Signal-loss failsafe", failsafe),
-            ("5. More left lock (servo only)", more_left))
+            ("5. More left lock (servo only)", more_left), ("6. Reverse (three-point turns)", reverse_sweep))
 
 
 def main() -> int:
@@ -221,6 +270,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Interactive wheels-off-the-ground bench test")
     ap.add_argument("--host", default=cfg.ip)
     ap.add_argument("--port", type=int, default=cfg.control_port)
+    ap.add_argument("--section", type=int, choices=range(1, len(SECTIONS) + 1),
+                    help="run only this section, e.g. 6 (reverse)")
     args = ap.parse_args()
 
     bench = Bench(args.host, args.port)
@@ -229,7 +280,7 @@ def main() -> int:
         print(f"Bench test -> UDP {args.host}:{args.port}, 20 Hz")
         print("WHEELS OFF THE GROUND, fingers and cables clear, phone app closed.")
         print("Ctrl+C at any moment = stop the car and exit.")
-        for title, section in SECTIONS:
+        for title, section in SECTIONS if args.section is None else SECTIONS[args.section - 1:args.section]:
             print(f"\n=== {title} ===")
             try:
                 section(bench)

@@ -249,6 +249,10 @@ def run_live(args, cfg: Config) -> int:
               f"corner entry {min(c.corner_speed, top):.0f}% (0x{to_byte(min(c.corner_speed, top)):02X}), "
               f"push at full lock {min(c.scrub_speed, c.speed_cap):.0f}% "
               f"(0x{to_byte(min(c.scrub_speed, c.speed_cap)):02X}).")
+        if c.reverse_recovery:
+            print(f"[live] Three-point turns ON: backwards at 0x{to_byte(-c.reverse_speed):02X} for at most "
+                  f"{c.reverse_max_s:.1f} s, {c.recover_tries} per corner "
+                  f'(off: {{"controller": {{"reverse_recovery": false}}}} in --config).')
         if c.speed_cap < c.min_rolling_speed - 0.2:
             print(f"[live] WARNING: --max-throttle is below 0x{to_byte(c.min_rolling_speed):02X}; "
                   f"the car may stall in corners.")

@@ -198,6 +198,11 @@ class LaneDetector:
         white = (v >= white_thr) & (s <= c.white_max_saturation) & self.g_valid
         return road, white
 
+    def _short_enough(self, xs: np.ndarray, ys: np.ndarray) -> bool:
+        """Second chance for a blob too long for a dash in the ground model (pixels xs, ys of the
+        full frame).  The asphalt detector has none."""
+        return False
+
     def _find_dashes(self, white: np.ndarray, road: np.ndarray) -> List[_Dash]:
         c = self.cfg
         n, labels, stats, _ = cv2.connectedComponentsWithStats(white.astype(np.uint8), connectivity=8)
@@ -219,7 +224,8 @@ class LaneDetector:
             length, thick = max(ga, gb), min(ga, gb)
             slack = c.dash_slack_px * float(gf.mean()) ** 2 / (self.cam.fy * self.cam.cam_h)
             pix = float(gf.mean()) / self.cam.fx                # ground size of one pixel
-            if not (c.dash_min_length_m <= length <= c.dash_max_length_m + slack):
+            if length < c.dash_min_length_m or (length > c.dash_max_length_m + slack
+                                                and not self._short_enough(xs, ys + self.y0)):
                 continue
             if thick > c.dash_max_thickness_m + slack or length / max(thick, pix) < c.dash_min_aspect:
                 continue

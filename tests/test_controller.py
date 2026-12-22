@@ -64,7 +64,7 @@ def test_speed_reduced_on_sharp_turns():
     assert s_sharp == pytest.approx(ControllerConfig().corner_speed)
 
 
-@pytest.mark.parametrize("sign,wheel,byte", [(-1, 0.0, 0x40), (1, 100.0, 0xC0)])
+@pytest.mark.parametrize("sign,wheel,byte", [(-1, 0.0, 0x30), (1, 100.0, 0xC0)])
 def test_full_lock_is_reachable(sign, wheel, byte):
     """Both far off the line and at a corner; the old controller could not leave 20-80 %."""
     for e in (est(cte=sign * 1.0, heading=sign * 0.9), corner(0.25, sign)):
@@ -103,14 +103,14 @@ def test_brakes_before_the_corner_at_every_cap(cap):
 
 def test_default_top_speed_on_straights():
     _, s = settle(real_car(), est())
-    assert CarProtocol(CarConfig()).speed_to_byte(s) == 0x92
+    assert CarProtocol(CarConfig()).speed_to_byte(s) == 0x94
     assert settle(real_car(speed_cap=45.0), est())[1] == pytest.approx(45.0)     # the cap still lowers it
 
 
 def test_corner_speed_and_quick_exit():
     ctl = real_car()
     _, slow = settle(ctl, corner(0.30), n=8, dt=DT)
-    assert CarProtocol(CarConfig()).speed_to_byte(slow) == 0x8F
+    assert CarProtocol(CarConfig()).speed_to_byte(slow) == 0x90
     out = [ctl.update(est(cte=-0.3, heading=-0.3), DT)[1] for _ in range(25)]    # line straight again
     assert out[0] < out[-1] == pytest.approx(ctl.cfg.max_speed)                  # full speed within 1 s
 
@@ -171,7 +171,7 @@ def test_throttle_boost_against_tyre_scrub():
     speeds = [ctl.update(e, DT)[1] for _ in range(50)]
     assert speeds[8] == pytest.approx(c.corner_speed)              # enters the corner slowly ...
     assert speeds[-1] == pytest.approx(c.scrub_speed)              # ... then pushes
-    assert CarProtocol(CarConfig()).speed_to_byte(c.scrub_speed) == 0x93
+    assert CarProtocol(CarConfig()).speed_to_byte(c.scrub_speed) == 0x94
     assert ctl.update(lost(), DT)[1] == pytest.approx(c.scrub_speed)       # also in a blind turn
     assert ctl.update(lost(mat_share=0.0), DT)[1] == 0.0                   # a stop always wins
     capped = real_car(speed_cap=60.0)
@@ -283,7 +283,7 @@ def test_packet_matches_starter_protocol_exactly():
 def test_wheel_speed_byte_mapping():
     c = CarConfig(steer_trim=0.0)
     p = CarProtocol(c)
-    assert [p.wheel_to_byte(w) for w in (0, 25, 50, 75, 100)] == [0x40, 0x60, 0x80, 0xA0, 0xC0]
+    assert [p.wheel_to_byte(w) for w in (0, 25, 50, 75, 100)] == [0x30, 0x58, 0x80, 0xA0, 0xC0]
     assert p.wheel_to_byte(50) == c.steering_center
     assert p.wheel_to_byte(0) == c.steering_min           # full left
     assert p.wheel_to_byte(100) == c.steering_max         # full right
@@ -296,17 +296,35 @@ def test_wheel_speed_byte_mapping():
     assert pkt[9] == 0x80 and pkt[10] == 0x80 and pkt[14] == (pkt[9] ^ pkt[10] ^ pkt[11])
 
 
+def test_reverse_bytes_mirror_forward_and_stay_bounded():
+    """Negative speed = backwards (three-point turns only): below 0x80, never below reverse_max."""
+    c = CarConfig()
+    p = CarProtocol(c)
+    assert p.speed_to_byte(-ControllerConfig().reverse_speed) == 0x6E       # floor check: 2.3 cm/s at full lock
+    assert p.speed_to_byte(-100) == c.reverse_max == 0x68
+    assert p.speed_to_byte(-1000) == 0x68 and p.speed_to_byte(-0.5) == c.reverse_min_moving == 0x7A
+    steps = [p.speed_to_byte(-s) for s in range(1, 101)]
+    assert steps == sorted(steps, reverse=True) and min(steps) == 0x68 and max(steps) == 0x7A
+    assert tuple(p.command_packet(100, -50)[9:11]) == (0xC0, 0x71)           # full right, backwards
+    capped = CarProtocol(CarConfig(throttle_cap=0x8E))                       # --max-throttle 0x8E: both ways
+    assert capped.speed_to_byte(-100) == 0x72 and capped.speed_to_byte(100) == 0x8E
+    assert CarProtocol(CarConfig(throttle_invert=True)).speed_to_byte(-50) == 0x8F
+    ctl = AutonomousController(ControllerConfig(speed_cap=30.0))
+    ctl._limit_speed(-50.0, 0.04)
+    assert ctl.speed == -30.0
+
+
 def test_steering_trim_shifts_neutral_but_keeps_full_lock():
     p = CarProtocol(CarConfig())
-    assert CarConfig().steer_trim == -6.0
-    assert [p.wheel_to_byte(w) for w in (0, 50, 100)] == [0x40, 0x78, 0xC0]
+    assert CarConfig().steer_trim == -5.0
+    assert [p.wheel_to_byte(w) for w in (0, 50, 100)] == [0x30, 0x78, 0xC0]
     steps = [p.wheel_to_byte(w) for w in range(101)]
     assert steps == sorted(steps)
     assert tuple(p.command_packet(50, 60)[9:11]) == (0x78, p.speed_to_byte(60))
     assert tuple(p.command_packet(50, 0)[9:11]) == (0x80, 0x80)       # stop packet exactly as in the starter
     assert CarProtocol(CarConfig(steer_trim=6.0)).wheel_to_byte(50) == 0x88
     inverted = CarProtocol(CarConfig(steering_invert=True))
-    assert [inverted.wheel_to_byte(w) for w in (0, 50, 100)] == [0xC0, 0x88, 0x40]
+    assert [inverted.wheel_to_byte(w) for w in (0, 50, 100)] == [0xC0, 0x86, 0x30]
 
 
 class FakeSocket:
@@ -357,6 +375,8 @@ def test_real_car_interface_with_mocks():
         assert addr == (cfg.ip, cfg.control_port)
         assert data[cfg.steering_byte_offset] == cfg.steering_max
         assert data[cfg.throttle_byte_offset] == cfg.throttle_max
+        car.send(100.0, -50.0)                                               # three-point turn: backwards
+        assert sock.sent[-1][0][cfg.throttle_byte_offset] == 0x71
         n_before = len(sock.sent)
         import time
         time.sleep(0.2)                                    # heartbeat keeps re-sending

@@ -45,9 +45,11 @@ class LocalMap:
         self.v = self.c.min_speed_mps        # measured speed (m/s) and turn rate (rad/s, + = right)
         self.yaw_rate = 0.0
         self.path, self.borders, self.edges = NO_POINTS, NO_POINTS, NO_POINTS
-        self._ages = {}                      # time of every border / edge point
+        self._ages = {}                      # (time, distance driven) of every border / edge point
+        self._driven = 0.0                   # distance driven so far (m)
         self.seen = False                    # dashes of the followed line in this frame
         self.lost_s = 0.0                    # time since that was last true
+        self._drive, self._gain = 0.0, None  # recent throttle above standstill; speed per throttle
         self._poses: deque = deque()         # (time, pos, yaw) of the last speed_window_s
         self._time = 0.0
 
@@ -58,13 +60,20 @@ class LocalMap:
         return rotate(points + self.lens, self.yaw) + self.pos
 
     def update(self, dashes: np.ndarray, borders: np.ndarray, curvature: float, dt: float,
-               chained: bool = True, edges: np.ndarray = NO_POINTS) -> None:
-        """One frame.  ``chained``: the dashes are a line in driving order, not just single finds.  ``curvature``: steering in effect, used only while no dash can be matched."""
+               chained: bool = True, edges: np.ndarray = NO_POINTS, throttle: Optional[float] = None) -> None:
+        """One frame.  ``chained``: the dashes are a line in driving order, not just single finds.  ``curvature``: steering in effect, used only while no dash can be matched.
+        ``throttle``: speed command in effect; tells how the speed changes while it cannot be measured."""
         c = self.c
+        if throttle is not None:
+            drive = max(throttle - c.standstill_speed, 0.0)
+            self._drive += (drive - self._drive) * min(1.0, dt / c.speed_window_s)
+            if not self.seen and self._gain is not None:
+                self.v = float(np.clip(self._gain * self._drive, c.min_speed_mps, c.max_speed_mps))
         # 1) expected motion since the last frame, 2) correction from the dashes seen again
         turn = self.yaw_rate * dt if self.seen else self.v * dt * curvature
         self.pos = self.pos + self.v * dt * np.array([math.cos(self.yaw + turn / 2), math.sin(self.yaw + turn / 2)])
         self.yaw += turn
+        self._driven += self.v * dt
         self.seen = len(dashes) > 0 and self._add_dashes(np.asarray(dashes, float), chained)
         self.lost_s = 0.0 if self.seen else self.lost_s + dt
         self.borders, self.edges = self._remember("borders", borders), self._remember("edges", edges)
@@ -80,13 +89,25 @@ class LocalMap:
             span = self._time - t0
             self.v = float(np.clip(np.hypot(*(self.pos - p0)) / span, c.min_speed_mps, c.max_speed_mps))
             self.yaw_rate = float(np.clip((self.yaw - y0) / span, -2.0, 2.0))
+            self._gain = self.v / self._drive if self._drive > 5.0 else None
+
+    def coast(self, step: float, curvature: float) -> None:
+        """Moves the pose by dead reckoning only (``step`` < 0: backwards), e.g. while backing up
+        with no view behind.  Afterwards the car stands: its speed is measured from scratch."""
+        turn = step * curvature
+        self.pos = self.pos + step * np.array([math.cos(self.yaw + turn / 2), math.sin(self.yaw + turn / 2)])
+        self.yaw += turn
+        self._driven += abs(step)
+        self._poses.clear()
+        self.v = self.c.min_speed_mps
 
     def _remember(self, name: str, points: np.ndarray) -> np.ndarray:
-        """Adds near points and forgets old ones (their place gets wrong as the map drifts)."""
+        """Adds near points and forgets old ones (their place gets wrong as the map drifts).  A crawling
+        car keeps them for memory_m of driving even when that takes longer than memory_s."""
         near = points[np.hypot(points[:, 0], points[:, 1]) < self.c.border_range_m] if len(points) else NO_POINTS
         known = np.vstack([getattr(self, name), self._to_map(near)])
-        ages = np.concatenate([self._ages.get(name, np.zeros(0)), np.full(len(near), self._time)])
-        keep = ages > self._time - self.c.memory_s
+        ages = np.vstack([self._ages.get(name, np.zeros((0, 2))), np.tile([self._time, self._driven], (len(near), 1))])
+        keep = (ages[:, 0] > self._time - self.c.memory_s) | (ages[:, 1] > self._driven - self.c.memory_m)
         self._ages[name] = ages[keep]
         return known[keep]
 
@@ -145,7 +166,9 @@ class LocalMap:
         return True
 
     def line(self) -> np.ndarray:
-        """The dashes as a smooth line in the car's frame, extended straight at both ends."""
+        """The dashes as a smooth line in the car's frame.  Extended straight behind the car and, ahead,
+        along the bend of its last few centimetres: dashes that leave the picture on the way into a
+        corner do not turn into a straight line."""
         p = self.to_car(self.path)
         if len(p) < 2:
             return p
@@ -153,9 +176,20 @@ class LocalMap:
             a, b = p[:-1], p[1:]
             p = np.vstack([p[:1], np.stack([0.75 * a + 0.25 * b, 0.25 * a + 0.75 * b], 1).reshape(-1, 2), p[-1:]])
         head, tail = p[0] - p[min(4, len(p) - 1)], p[-1] - p[-min(4, len(p))]
-        far = np.linspace(0.02, self.c.extend_m, 12)[:, None]
-        return np.vstack([p[0] + far[::-1] * head / max(np.hypot(*head), 1e-6), p,
-                          p[-1] + far * tail / max(np.hypot(*tail), 1e-6)])
+        far = np.linspace(0.02, self.c.extend_m, 12)
+        return np.vstack([p[0] + far[::-1, None] * head / max(np.hypot(*head), 1e-6), p, self._bend_on(p, far)])
+
+    def _bend_on(self, p: np.ndarray, far: np.ndarray) -> np.ndarray:
+        """Points ``far`` beyond the end of ``p``, on the arc that its last ``bend_window_m`` follow."""
+        arc = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(p, axis=0).T))])
+        a = p[np.searchsorted(arc, arc[-1] - self.c.bend_window_m)]
+        m = p[np.searchsorted(arc, arc[-1] - 0.5 * self.c.bend_window_m)]
+        h1, h2 = math.atan2(*(m - a)[::-1]), math.atan2(*(p[-1] - m)[::-1])
+        k = ((h2 - h1 + math.pi) % (2 * math.pi) - math.pi) / max(0.5 * min(self.c.bend_window_m, arc[-1]), 1e-3)
+        k = float(np.clip(k, -self.c.max_bend, self.c.max_bend))
+        h = h2 + k * far
+        step = np.diff(np.concatenate([[0.0], far]))
+        return p[-1] + np.cumsum(np.stack([np.cos(h - 0.5 * k * step), np.sin(h - 0.5 * k * step)], 1) * step[:, None], 0)
 
 
 @dataclass
@@ -164,6 +198,9 @@ class Plan:
     clearance_m: float                       # smallest distance body - border on the chosen path
     edge_m: float                            # smallest distance body - end of the mat on its first part
     demand: float                            # sharpest curvature of the line ahead, share of full lock
+    far_demand: float = 0.0                  # the same up to exit_ahead_m
+    ahead_m: float = 1.0                     # how far ahead real dashes are known
+    angle: float = 0.0                       # rad between the car and the line just ahead (+ = line to the right)
 
 
 class PathPlanner:
@@ -179,29 +216,34 @@ class PathPlanner:
         first = np.concatenate([both * np.linspace(-1.0, 1.0, 9), extra])
         rest = np.concatenate([both * np.linspace(-1.0, 1.0, 5), extra[1:]])
         self.fan = np.stack(np.meshgrid(first, rest, rest, indexing="ij"), -1).reshape(-1, 3)
+        self._locks = (-left, right)                 # a whole path at full lock is one of the fan
+        self._lock_edge = {}
         self.reset()
 
     def reset(self) -> None:
         self.map.reset()
         self.steer = 0.0
-        self._sent: deque = deque()          # (duration, steer) the car has not reacted to yet
+        self._sent: deque = deque()          # (duration, steer, speed) the car has not reacted to yet
 
     def in_effect(self) -> float:
         """Curvature the car is showing now, i.e. from the command one response delay ago."""
         return float(self.vehicle.curvature(self._sent[0][1] if self._sent else self.steer))
 
-    def note_command(self, steer: float, dt: float) -> None:
-        """Call once per frame with the steering that is really sent."""
+    def throttle_in_effect(self) -> Optional[float]:
+        return self._sent[0][2] if self._sent else None
+
+    def note_command(self, steer: float, dt: float, speed: float = 0.0) -> None:
+        """Call once per frame with what is really sent."""
         self.steer = steer
-        self._sent.append((dt, steer))
-        while sum(d for d, _ in self._sent) > self.c.response_delay_s + 1e-9:
+        self._sent.append((dt, steer, speed))
+        while sum(s[0] for s in self._sent) > self.c.response_delay_s + 1e-9:
             self._sent.popleft()
 
     # ------------------------------------------------------------------ paths
     def _start(self):
         """Rear axle at the moment a command sent now starts to act."""
         x = y = yaw = 0.0
-        for d, u in self._sent:
+        for d, u, _ in self._sent:
             step = self.map.v * d
             turn = step * float(self.vehicle.curvature(u))
             x, y, yaw = x + step * math.cos(yaw + turn / 2), y + step * math.sin(yaw + turn / 2), yaw + turn
@@ -221,7 +263,7 @@ class PathPlanner:
         return np.array(out).transpose(1, 2, 0)
 
     # -------------------------------------------------------------- clearance
-    def _grids(self, line: np.ndarray, borders: np.ndarray):
+    def _grids(self, line: np.ndarray, borders: np.ndarray, blind: bool = False):
         """Distance to the line and free distance for a body point, on a grid around the car."""
         c = self.c
         size = (int(0.8 / c.cell_m), int(0.8 / c.cell_m))
@@ -233,6 +275,8 @@ class PathPlanner:
         near = self._distance(borders, size)
         if near is not None:
             free = np.where(free > 0.0, np.minimum(free, near), free)
+            if blind and c.centre_from_borders:              # without dashes: half a lane from a border line
+                off = np.minimum(off, np.abs(near - c.half_lane_m))
         return off, free, self._distance(self.map.to_car(self.map.edges), size, c.edge_votes)
 
     def _distance(self, points: np.ndarray, size, votes: int = 1) -> Optional[np.ndarray]:
@@ -264,7 +308,7 @@ class PathPlanner:
         line = self.map.line()
         if len(line) < 2:
             return None
-        off, free, edge = self._grids(line, self.map.to_car(self.map.borders))
+        off, free, edge = self._grids(line, self.map.to_car(self.map.borders), not self.map.seen)
         x, y, a = self._paths(self._start())
         ca, sa = np.cos(a)[..., None], np.sin(a)[..., None]
         fwd, right = self.outline.T
@@ -284,17 +328,60 @@ class PathPlanner:
         if edge is not None:
             to_edge = self._look_up(edge, *body).min(-1)
             cost += c.edge_weight * (np.maximum(1.0 - to_edge / c.edge_gap_m, 0.0) ** 2).mean(1)
+        along = np.cumsum(np.repeat(c.segments_m, c.steps)) / c.steps - 1e-9
+        self._lock_edge = {k: float(to_edge[np.all(self.fan == k, 1)][0, along <= c.stop_reach_m].min())
+                           for k in self._locks}
         best = int(cost.argmin())
         w = np.exp(-(cost - cost[best]) / c.softness)
         k = float((w * self.fan[:, 0]).sum() / w.sum())
-        return Plan(steer=k / abs(float(self.vehicle.curvature(math.copysign(1.0, k)))), clearance_m=float(clear[best].min()),
-                    edge_m=float(to_edge[best, np.cumsum(np.repeat(c.segments_m, c.steps)) / c.steps
-                                         <= c.stop_reach_m + 1e-9].min()),
-                    demand=self._demand(line))
+        return Plan(steer=k / abs(float(self.vehicle.curvature(math.copysign(1.0, k)))),
+                    clearance_m=float(clear[best].min()),
+                    edge_m=float(to_edge[best, along <= c.stop_reach_m].min()),
+                    demand=self._demand(line), far_demand=self._demand(line, c.exit_ahead_m),
+                    **self._outlook(line))
 
-    def _demand(self, line: np.ndarray) -> float:
-        """Sharpest curvature of the line up to brake_ahead_m, as a share of full lock."""
-        ahead = line[(line[:, 0] > 0.0) & (np.hypot(line[:, 0], line[:, 1]) < self.c.brake_ahead_m)]
+    def lock_edge(self, side: int) -> float:
+        """From the last plan(): closest the body comes to the mat's edge within stop_reach_m on
+        the path at full lock to one side (-1 left, +1 right); 1 m without a known edge."""
+        return self._lock_edge.get(self._locks[side > 0], 1.0)
+
+    def room(self, curvature: float, reach: float, backwards: bool = False, gap: float = 0.0) -> float:
+        """How far the car can go on one arc (up to ``reach``) before its body comes closer than
+        ``gap`` to a remembered point of the mat's edge.  Unknown ground counts as free."""
+        edges = self.map.to_car(self.map.edges)
+        if not len(edges):
+            return reach
+        sign = -1.0 if backwards else 1.0
+        s = np.arange(1, int(reach / 0.005) + 1) * 0.005
+        a = sign * s * curvature
+        if abs(curvature) > 1e-6:
+            x, y = np.sin(a) / curvature, (1.0 - np.cos(a)) / curvature
+        else:
+            x, y = sign * s, np.zeros_like(s)
+        fwd, right = self.outline.T
+        bx = x[:, None] + fwd * np.cos(a)[:, None] - right * np.sin(a)[:, None]
+        by = y[:, None] + fwd * np.sin(a)[:, None] + right * np.cos(a)[:, None]
+        body = np.stack([bx.ravel(), by.ravel()], 1)
+        near = np.hypot(body[:, None, 0] - edges[None, :, 0], body[:, None, 1] - edges[None, :, 1]).min(1)
+        bad = np.flatnonzero(near.reshape(len(s), -1).min(1) < gap)
+        return float(s[bad[0] - 1]) if len(bad) and bad[0] > 0 else 0.0 if len(bad) else reach
+
+    def _outlook(self, line: np.ndarray) -> dict:
+        """How far real dashes reach ahead, and the angle of the line a little ahead of the car."""
+        known = self.map.to_car(self.map.path)
+        ahead = float(np.hypot(*known[known[:, 0] > 0.0].T).max(initial=0.0)) if len(known) else 0.0
+        front = line[line[:, 0] > 0.0]
+        if len(front) < 2:
+            return dict(ahead_m=ahead)
+        j = int(np.argmin(np.abs(np.hypot(front[:, 0], front[:, 1]) - self.c.align_at_m)))
+        d = front[min(j + 2, len(front) - 1)] - front[max(j - 2, 0)]
+        return dict(ahead_m=ahead, angle=float(math.atan2(d[1], d[0])))
+
+    def _demand(self, line: np.ndarray, reach: Optional[float] = None) -> float:
+        """Sharpest curvature of the line up to ``reach`` (default: the braking distance), as a share of full lock."""
+        if reach is None:
+            reach = self.c.brake_ahead_m + self.c.brake_ahead_s * max(self.map.v - 0.15, 0.0)
+        ahead = line[(line[:, 0] > 0.0) & (np.hypot(line[:, 0], line[:, 1]) < reach)]
         if len(ahead) < 3:
             return 0.0
         arc = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(ahead, axis=0).T))])
