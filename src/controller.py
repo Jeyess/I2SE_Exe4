@@ -94,6 +94,8 @@ class AutonomousController:
         self.recover: Optional[dict] = None   # three-point turn under way: phase, side, time, ...
         self.recover_count = 0       # three-point turns in this corner
         self.recover_ok_m = 0.0      # normal driving since the last one
+        self.white_mat = False       # last mat seen was white (backs up faster than the pink one)
+        self.low_share_time = 0.0    # time with less mat just ahead than edge_mat_share
 
     def bend_weight(self, est: LaneEstimate) -> float:
         """0 on straights and gentle curves .. 1 for a real corner ahead."""
@@ -169,6 +171,7 @@ class AutonomousController:
                      edges=est.edges_m, throttle=p.throttle_in_effect())
         seen = p.map.seen
         share = 1.0 if est.mat_share is None else est.mat_share
+        self.low_share_time = self.low_share_time + dt if share < c.edge_mat_share else 0.0   # (a lurch is no edge)
         if seen:
             self.seen_time += dt
             self.gave_up = False
@@ -179,7 +182,7 @@ class AutonomousController:
             self.blind_time += dt
             self.blind_m += p.map.v * dt                      # a crawling car may take its time
             self.gave_up = (self.gave_up or self.blind_m > c.blind_turn_m or self.blind_time > c.blind_max_s
-                            or share < c.edge_mat_share)
+                            or self.low_share_time >= c.share_hold_s - 1e-6)
         plan = p.plan()
         if self.recover is not None:
             out = self._turning_forward(plan, seen, share, dt)
@@ -275,15 +278,15 @@ class AutonomousController:
             if room < c.reverse_min_m:                       # the nose would swing over the edge: straight back
                 back = 0
                 room = p.room(0.0, c.reverse_m, backwards=True, gap=c.reverse_gap_m)
+            if room < c.reverse_min_m:                       # mat edge right behind: no turn possible; the
+                self.recover, self.gave_up = None, True      # wheels stay where they are (run 2026-12-23 10:53
+                return self.wheel, 0.0                       # stood with them swung straight to no use)
             r.update(back=back, room=room)
         if r["phase"] == "pause" and r["t"] > c.recover_pause_s + 1e-6:    # whole frames standing
-            if r["room"] < c.reverse_min_m:                  # mat edge right behind: no turn possible
-                self.recover, self.gave_up = None, True
-                return self.wheel, 0.0
-            r.update(phase="back", t=0.0, dur=min(r["room"] / c.reverse_mps, c.reverse_max_s))
+            r.update(phase="back", t=0.0, dur=min(r["room"] / self._reverse_mps(), c.reverse_max_s))
         if r["phase"] == "back":
             if r["t"] <= r["dur"]:
-                p.map.coast(-c.reverse_mps * dt, float(p.vehicle.curvature(r["back"])))
+                p.map.coast(-self._reverse_mps() * dt, float(p.vehicle.curvature(r["back"])))
                 return 50.0 + 50.0 * r["back"], -c.reverse_speed
             r.update(phase="settle", t=0.0)
         if r["phase"] == "settle" and r["t"] > c.recover_pause_s + 1e-6:
@@ -291,6 +294,9 @@ class AutonomousController:
             self.blind_time = self.blind_m = self.seen_time = 0.0
             return 50.0 + 50.0 * side, c.recover_speed
         return 50.0 + 50.0 * (r["back"] if r["phase"] == "pause" else side), 0.0
+
+    def _reverse_mps(self) -> float:
+        return self.cfg.white_reverse_mps if self.white_mat else self.cfg.reverse_mps
 
     def _turning_forward(self, plan, seen: bool, share: float, dt: float) -> Optional[Tuple[float, float]]:
         """Forward at the turning lock after backing up; None once the dashes are back (normal driving)."""
@@ -303,7 +309,7 @@ class AutonomousController:
             self.blind_time = self.blind_m = 0.0
             self.gave_up = False
             return None
-        if ((plan is not None and p.lock_edge(side) < p.c.stop_gap_m) or share < c.edge_mat_share
+        if ((plan is not None and p.lock_edge(side) < p.c.stop_gap_m) or self.low_share_time >= c.share_hold_s - 1e-6
                 or r["m"] > c.recover_forward_m or r["t"] > c.blind_max_s):
             self.recover = None                              # mat edge again or still no dashes: once more, or stop
             if self._may_recover():
@@ -315,6 +321,8 @@ class AutonomousController:
 
     def update(self, est: LaneEstimate, dt: float) -> Tuple[float, float]:
         c = self.cfg
+        if est.white_mat is not None:
+            self.white_mat = est.white_mat
         if len(est.dashes_m) or len(self.planner.map.path):
             return self._send(*self._planned(est, dt), dt)
         seen = est.valid and est.source != "hold"

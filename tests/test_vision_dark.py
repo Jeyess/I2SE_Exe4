@@ -19,6 +19,7 @@ FLOOR, PINK = (108, 112, 110), (150, 110, 235)
 def config(line_color="black"):
     cfg = Config()
     cfg.vision.line_color = line_color
+    cfg.sim.lens_shading = True                          # mat pictures shaded like the real lens's
     return cfg
 
 
@@ -98,11 +99,12 @@ def test_line_passes_through_the_dashes(sim):
 
 
 # ----------------------------------------------------------------- whole laps
-def drive_lap(track, seconds=80, left=7.4, right=7.4, pace=1.0, cap=100.0, cfg=None, start=0.03):
-    """Up to one lap with the car as measured; returns (car, list of (wheel, speed, clearance, edge))."""
+def drive_lap(track, seconds=80, left=7.4, right=7.4, pace=1.0, cap=100.0, cfg=None, start=0.03, back_mps=0.045):
+    """Up to one lap with the car as measured; returns (car, list of (wheel, speed, clearance, edge)).
+    The simulated mats are white: the car backs up as on the white mat (3.4-5.8 cm/s, run 2026-12-23 11:50)."""
     cfg = cfg or config()
     cfg.controller.speed_cap = cap
-    car = MeasuredCar(track, cfg, left, right, pace, start)
+    car = MeasuredCar(track, cfg, left, right, pace, start, back_mps)
     det, ctl = LaneDetector(cfg.vision, cfg.camera), AutonomousController(cfg.controller, cfg.vehicle, cfg.planner)
     log, stopped = [], 0
     while car.sim.stats.laps < 1 and len(log) < 25 * seconds and stopped < 40:
@@ -299,6 +301,45 @@ def test_white_mat_edge_with_grey_floor_beyond():
     assert est.dashes_m[-1, 1] < est.dashes_m[0, 1] - 0.1                     # bending left
     d = np.hypot(*est.edges_m.T)
     assert len(d) >= 10 and 0.2 < d.min() < 0.32
+
+
+def test_white_mat_end_ahead_with_floor_and_cupboard_beyond():
+    """White mat, run 2026-12-23 10:53 at 10.9 s (640x360 still): the car stands 10 cm before the end of
+    the mat in a 90 degree right turn, grey floor and a beige cupboard beyond.  Neither is mat: the
+    picture's foot is mat, the end of the mat is found 0.1 m ahead and the line still bends right."""
+    det, frame = detector(), cv2.imread("tests/data/white_mat_floor_ahead.png")
+    for _ in range(6):                                  # a new line needs a few frames to be trusted
+        est = det.detect(frame)
+    assert est.source == "dashes" and est.mat_share > 0.8
+    assert (est.dashes_m[:, 1] > 0.0).all()                                   # to the right
+    d = np.hypot(*est.edges_m.T)
+    assert len(d) >= 20 and 0.08 < d.min() < 0.15
+
+
+def test_shaded_right_side_of_the_picture_is_still_mat():
+    """White mat, run 2026-12-23 11:18 at 27.3 s (640x360 still), in the middle right-hand hairpin: the
+    lens darkens the picture's right side to 0.66 of the mat's brightness and tints it blue.  Read as
+    floor and ink, it put mat edges and borders into the right-lock path; the car steered 70-80 %, went
+    wide over the outer border and later took the next lane.  Corrected for the lens shading it is mat."""
+    det, frame = detector(), cv2.imread("tests/data/white_mat_shaded_right.png")
+    for _ in range(6):                                  # a new line needs a few frames to be trusted
+        est = det.detect(frame)
+    assert est.source == "dashes" and est.n_dashes >= 3 and (est.dashes_m[:, 1] > 0.05).all()
+    near_right = (est.edges_m[:, 1] > 0.0) & (np.hypot(*est.edges_m.T) < 0.3)
+    assert not near_right.any()
+    mat, ink = det._dark._segment(frame[det._dark.y0:])
+    side = (slice(40, None), slice(580, None))          # lower right corner of the picture
+    assert mat[side].mean() > 0.85 and ink[side].mean() < 0.1
+
+
+def test_the_estimate_tells_the_white_mat_from_the_pink_one():
+    """The controller backs up faster on the white mat.  Run 2026-12-23 11:50 at 37.08 s (640x360 still):
+    starting off after a reverse the car lurched and the camera looked up at the room; little mat in
+    the picture's foot (a dip the controller must outlast), but still the white mat."""
+    est = detector().detect(cv2.imread("tests/data/white_mat_lurch.png"))
+    assert est.white_mat is True and est.mat_share < 0.5
+    assert detector().detect(cv2.imread("tests/data/white_mat_shaded_right.png")).white_mat is True
+    assert detector().detect(cv2.imread("tests/data/pink_mat.jpg")).white_mat is False
 
 
 def test_mat_colours_can_be_limited_to_white():

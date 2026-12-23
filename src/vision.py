@@ -68,6 +68,7 @@ class LaneEstimate:
     bend_curvature: float = 0.0         # 1/m, arc that starts now and rounds that bend (+ = right)
     # Share of white mat in the bottom fifth of the image (None = not measured, e.g. on asphalt)
     mat_share: Optional[float] = None
+    white_mat: Optional[bool] = None    # True: hardly any pink in view (white mat), False: pink mat, None: unknown
     # Ground points (forward, right) in real metres from the camera, for src/planner.py (white mat only)
     dashes_m: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))   # centres, in driving order
     borders_m: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))  # first line or mat edge per direction

@@ -222,6 +222,12 @@ class FPVSimulator:
             img = (img * (1.0 - self._haze) + self._background * self._haze).astype(np.uint8)
         if self.brightness != 1.0:
             img = cv2.convertScaleAbs(img, alpha=self.brightness, beta=0)
+        if self.cfg.sim.lens_shading:                         # the real lens darkens the sides
+            if getattr(self, "_shade", None) is None or self._shade.shape[1] != img.shape[1]:
+                x, gain = zip(*self.cfg.vision.dark.lens_shade)
+                w = img.shape[1]
+                self._shade = np.interp((np.arange(w) + 0.5) / w, x, gain).astype(np.float32)[None, :, None]
+            img = (img * self._shade).astype(np.uint8)
         if self._noise:
             n = self._noise[self._frame_no % len(self._noise)]
             img = np.clip(img.astype(np.int16) + n, 0, 255).astype(np.uint8)

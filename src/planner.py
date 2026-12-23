@@ -253,8 +253,10 @@ class PathPlanner:
     def _start(self):
         """Rear axle at the moment a command sent now starts to act."""
         x = y = yaw = 0.0
-        for d, u, _ in self._sent:
-            step = self.map.v * d
+        # frames sent as a stop (or backwards) do not carry the car on: a braked car taken 0.44 s on at its
+        # last speed (9 cm) was planned past the end of the mat and stood for good (run 2026-12-23 10:53)
+        for d, u, speed in self._sent:
+            step = self.map.v * d if speed > 0.0 else 0.0
             turn = step * float(self.vehicle.curvature(u))
             x, y, yaw = x + step * math.cos(yaw + turn / 2), y + step * math.sin(yaw + turn / 2), yaw + turn
         return x, y, yaw
@@ -359,8 +361,15 @@ class PathPlanner:
         """How far the car can go on one arc (up to ``reach``) before its body comes closer than
         ``gap`` to a remembered point of the mat's edge.  Unknown ground counts as free."""
         edges = self.map.to_car(self.map.edges)
+        edges = edges[np.hypot(edges[:, 0], edges[:, 1]) < reach + gap + 0.1] if len(edges) else edges
         if not len(edges):
             return reach
+        # the outline every 5 mm: corners alone seem to come closer while sliding past an edge beside the car
+        lo, hi = self.outline.min(0), self.outline.max(0)
+        f = np.linspace(lo[0], hi[0], int((hi[0] - lo[0]) / 0.005) + 2)
+        r = np.linspace(lo[1], hi[1], int((hi[1] - lo[1]) / 0.005) + 2)
+        outline = np.vstack([np.stack([f, np.full_like(f, lo[1])], 1), np.stack([f, np.full_like(f, hi[1])], 1),
+                             np.stack([np.full_like(r, lo[0]), r], 1), np.stack([np.full_like(r, hi[0]), r], 1)])
         sign = -1.0 if backwards else 1.0
         s = np.arange(1, int(reach / 0.005) + 1) * 0.005
         a = sign * s * curvature
@@ -368,15 +377,15 @@ class PathPlanner:
             x, y = np.sin(a) / curvature, (1.0 - np.cos(a)) / curvature
         else:
             x, y = sign * s, np.zeros_like(s)
-        fwd, right = self.outline.T
+        fwd, right = outline.T
         bx = x[:, None] + fwd * np.cos(a)[:, None] - right * np.sin(a)[:, None]
         by = y[:, None] + fwd * np.sin(a)[:, None] + right * np.cos(a)[:, None]
         body = np.stack([bx.ravel(), by.ravel()], 1)
-        near = np.hypot(body[:, None, 0] - edges[None, :, 0], body[:, None, 1] - edges[None, :, 1]).min(1)
-        near = near.reshape(len(s), -1).min(1)
-        # already closer than gap: any way that does not come closer still counts (away from the edge)
-        now = float(np.hypot(*(self.outline[:, None, :] - edges[None, :, :]).transpose(2, 0, 1)).min())
-        bad = np.flatnonzero(near < min(gap, now - 0.002))
+        near = np.hypot(body[:, None, 0] - edges[None, :, 0], body[:, None, 1] - edges[None, :, 1])
+        near = near.reshape(len(s), len(fwd), -1).min(1)                 # (step, edge point)
+        # an edge point already closer than gap only counts once the body comes closer still (moving away)
+        now = np.hypot(*(outline[:, None, :] - edges[None, :, :]).transpose(2, 0, 1)).min(0)
+        bad = np.flatnonzero((near < np.minimum(gap, now - 0.002)).any(1))
         return float(s[bad[0] - 1]) if len(bad) and bad[0] > 0 else 0.0 if len(bad) else reach
 
     def _outlook(self, line: np.ndarray) -> dict:

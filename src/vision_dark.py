@@ -51,7 +51,7 @@ class DarkDashDetector(LaneDetector):
         self._sign_reach = np.ones((2 * d.sign_reach_px + 1, 2 * d.sign_reach_px + 1), np.uint8)
 
     def detect(self, frame):
-        self.last_mask = self.last_white = None
+        self.last_mask = self.last_white = self._white = None
         self.last_dashes = []
         try:
             est = self._detect(frame)
@@ -69,7 +69,7 @@ class DarkDashDetector(LaneDetector):
             f, lat = np.array([q.center for q in use]).T
             seen = self._real_ground(*self.cam.project_ground(f, -lat))
         return replace(est, mat_share=0.0 if near is None else float(near.mean()), dashes_m=seen,
-                       borders_m=borders, edges_m=edges)
+                       borders_m=borders, edges_m=edges, white_mat=self._white)
 
     def _real_ground(self, u, v) -> np.ndarray:
         """Pixels -> (forward, right) on the mat in real metres, with the calibrated lens."""
@@ -147,6 +147,13 @@ class DarkDashDetector(LaneDetector):
             pink = (r >= b) & (b >= g) & ((r - g) >= d.pink_min_chroma * r)
         return plain | pink, pink
 
+    def _shade(self, width: int) -> np.ndarray:
+        """Lens brightness gain of each column (``lens_shade``), as a row."""
+        if getattr(self, "_gain", None) is None or self._gain.shape[1] != width:
+            x, gain = zip(*self.d.lens_shade)
+            self._gain = np.interp((np.arange(width) + 0.5) / width, x, gain).astype(np.float32)[None, :]
+        return self._gain
+
     def _segment(self, roi_bgr: np.ndarray):
         """(mat, ink) masks of the ROI; None for blank frames or when there is no mat."""
         d = self.d
@@ -156,6 +163,15 @@ class DarkDashDetector(LaneDetector):
             return None
         plain, pink = self._mat_colour(blurred, s)
         half = v.shape[0] // 3                                 # reference: surface near the car
+        self._white = "white" in d.mat_colors and float(pink.mean()) < d.white_max_pink
+        if self._white:
+            # white mat (hardly any pink in view): undo the lens shading, V as if the sides were as
+            # bright as the middle, their blue tint no colour.  The pink mat has its own allowance
+            # (pink_rel_v, ink_local_rel).
+            gain = self._shade(v.shape[1])
+            v = np.minimum(v / gain, 255.0).astype(np.uint8)
+            plain |= (s <= d.mat_max_saturation + d.shade_saturation * (1.0 - gain)) \
+                & (blurred[..., 0] >= blurred[..., 1])
         near = v[half:][(plain & (v >= d.mat_min_v))[half:]]
         if near.size < d.mat_min_share * v[half:].size:
             return np.zeros(v.shape, bool), np.zeros(v.shape, bool)

@@ -1,5 +1,6 @@
 """The car's real size: rear-axle pivot, body outline, border lines and the end of the mat."""
 
+import math
 from dataclasses import replace
 
 import numpy as np
@@ -157,7 +158,8 @@ def test_blind_drive_follows_the_remembered_line_and_ends():
     assert speeds[10][0] > 60.0 and 0.0 < speeds[10][1] <= ctl.cfg.mat_corner_speed
     assert speeds[-1][1] == 0.0                                               # not for ever
     _, ctl = settle(estimate(corner(0.10, 1)), reverse_recovery=False)
-    assert ctl.update(estimate(np.zeros((0, 2)), mat_share=0.4), DT)[1] == 0.0    # less mat ahead: at once
+    low = [ctl.update(estimate(np.zeros((0, 2)), mat_share=0.4), DT)[1] for _ in range(6)]
+    assert low[0] > 0.0 and low[-1] == 0.0                     # less mat ahead: after share_hold_s, not one frame
 
 
 def test_blind_limit_counts_distance_for_a_crawling_car():
@@ -453,6 +455,70 @@ def test_backs_up_straight_when_the_nose_would_swing_over_the_edge():
     log = blind_until_stop(ctl, 60)
     back = log[log[:, 1] < 0.0]
     assert len(back) and np.all(back[:, 0] == 50.0)                           # backs up, wheels straight
+
+
+def test_a_braked_car_is_planned_where_it_stands():
+    """White mat, run 2026-12-23 10:53: the near-edge brake stopped the car at full right lock; the plan
+    still took it 0.44 s on at the last measured 20 cm/s (9 cm), past the end of the mat, so it stood
+    for good.  Stops (and backing up) sent within the response delay do not carry the car on."""
+    p = PathPlanner(PlannerConfig(), CAR)
+    p.map.v = 0.20
+    for _ in range(15):
+        p.note_command(1.0, DT, 0.0)
+    assert p._start() == (0.0, 0.0, 0.0)
+    for _ in range(15):
+        p.note_command(1.0, DT, 68.0)
+    assert math.hypot(*p._start()[:2]) > 0.07                                 # rolling: 0.44 s on
+
+
+def test_no_room_either_way_keeps_the_wheels_at_the_lock():
+    """Same run: neither the other lock nor straight back had room; the pause swung the wheels straight
+    and the car stood there at 50 %.  Now it stops at once with the wheels left at the lock."""
+    _, ctl = settle(estimate(corner(0.07, -1)))
+    log = blind_until_stop(ctl, 400)
+    stop = np.flatnonzero(np.diff(np.sign(log[:, 1])) < 0)[0] + 1             # first pause
+    _, ctl = settle(estimate(corner(0.07, -1)))
+    blind_until_stop(ctl, stop)
+    m = ctl.planner.map
+    m.edges = m._to_map(np.vstack([wall(-0.05), nose_edge()]) - CAR_LENS)     # behind and beside the nose
+    m._ages["edges"] = np.tile([m._time, m._driven], (len(m.edges), 1))
+    wheel = ctl.wheel
+    log = blind_until_stop(ctl, 40)
+    assert np.all(log[:, 1] == 0.0) and np.all(log[:, 0] == wheel) and abs(wheel - 50.0) >= 25.0
+
+
+def forward_after_backing(white, shares):
+    """(wheel, speed) of the forward phase of a three-point turn (blind, left corner) seeing ``shares``."""
+    _, ctl = settle(estimate(corner(0.07, -1)))
+    ctl.white_mat = white
+    log = blind_until_stop(ctl, 900)
+    first = int(np.flatnonzero(log[:, 1] < 0.0)[0])
+    back = int(np.flatnonzero(log[first:, 1] >= 0.0)[0])
+    _, ctl = settle(estimate(corner(0.07, -1)))
+    ctl.white_mat = white
+    blind_until_stop(ctl, first + back + 8)                                   # into the forward phase
+    assert ctl.recover is not None and ctl.recover["phase"] == "forward"
+    return back, np.array([ctl.update(estimate(np.zeros((0, 2)), mat_share=s), DT) for s in shares])
+
+
+def test_a_lurch_after_backing_up_is_no_mat_edge():
+    """White mat, run 2026-12-23 11:50 at 37.0 s: driving off after a three-point turn the car lurched and
+    the camera looked up for 3-4 frames (mat share 0.88 -> 0.19); that one dip ended the forward phase
+    and a second reverse took the car off the mat.  A dip must last share_hold_s; a real edge still stops."""
+    _, out = forward_after_backing(True, [0.9, 0.19, 0.26, 0.18, 0.9, 0.9])
+    assert np.all(out[:, 1] > 0.0)                                            # drives on
+    _, out = forward_after_backing(True, [0.9] + [0.3] * 8)
+    assert out[-1, 1] <= 0.0 and out[:5, 1].min() > 0.0                       # mat really ends: not at once
+
+
+def test_backing_up_on_the_white_mat_is_shorter_in_time():
+    """Same run: the white mat lets the car back at 3.4-5.8 cm/s against 2.3 on the pink one; timed for
+    the pink mat it backed 9 cm instead of 5.5, its rear to the mat edge."""
+    c = ControllerConfig()
+    pink, _ = forward_after_backing(False, [0.9])
+    white, _ = forward_after_backing(True, [0.9])
+    assert pink * DT == pytest.approx(c.reverse_m / c.reverse_mps, abs=2 * DT)
+    assert white * DT == pytest.approx(c.reverse_m / c.white_reverse_mps, abs=2 * DT)
 
 
 def test_blind_in_a_turn_the_car_is_taken_to_crawl():

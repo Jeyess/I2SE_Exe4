@@ -79,6 +79,18 @@ class DarkLineConfig:
     mat_rel_v: float = 0.78               # mat: V above this share of the median mat brightness
     mat_colors: tuple = ("white", "pink")  # mat surfaces accepted (the floor is darker and grey)
     mat_max_saturation: int = 70          # white mat: wood and skin are more colourful
+    # The lens darkens the picture's sides and tints them blue: the white mat beside the picture's right
+    # edge fell to 0.66 of its brightness (S 60-90), below the mat rule and even below ink, so false
+    # borders and mat edges closed the right-lock path through a hairpin and the car went wide over the
+    # border (run 2026-12-23 11:18).  Brightness share of the mat across the picture (x / width, gain;
+    # 80th percentile of 3 white-mat runs, both directions); V is divided by it before every threshold.
+    lens_shade: Tuple[Tuple[float, float], ...] = ((0.0, 0.78), (0.03, 0.81), (0.10, 0.86), (0.19, 0.92),
+                                                   (0.31, 0.99), (0.50, 1.0), (0.69, 0.94), (0.81, 0.85),
+                                                   (0.91, 0.78), (0.97, 0.72), (1.0, 0.66))
+    shade_saturation: float = 100.0       # ... and bluish pixels (blue >= green) may be this much more coloured
+                                          # per unit of shading (1 - gain): S limit 104 at the right edge
+    white_max_pink: float = 0.08          # ... only on the white mat: less pink in view than this (white runs <= 0.03,
+                                          # pink runs >= 0.15, also looking over the floor)
     pink_min_chroma: float = 0.20         # pink mat: red strongest, blue above green, (R - G) / R at least this
     pink_rel_v: float = 0.65              # pink mat: this share of its brightness is enough (no floor is pink); the
                                           # car's corner of the picture is dim and purple (run 2026-12-22 14:47)
@@ -331,6 +343,9 @@ class ControllerConfig:
     relock_s: float = 0.2                # dashes back for this long -> the next blind turn gets full time
     min_mat_share: float = 0.15          # less white mat than this just ahead: off the mat -> stop
     edge_mat_share: float = 0.50         # same while no dash is seen (>= 0.7 on a whole real lap)
+    share_hold_s: float = 0.2            # ... for this long: starting off after backing up the car lurched, the
+                                         # camera looked up for 3+ frames (mat share 0.88 -> 0.19) and a second
+                                         # reverse took it off the mat (run 2026-12-23 11:50)
 
     # Three-point turn (mat): a stop at the mat's edge or at the end of a blind turn while the wheels
     # are at a lock becomes pause, back up at the opposite lock, pause, forward at the turning lock
@@ -344,6 +359,9 @@ class ControllerConfig:
                                          # other lock at its start (0.3 s with a 0.22 s ramp left the servo ~0.08 s)
     reverse_speed: float = 66.7          # backwards, same scale as forward: 66.7 % -> 0x6E (floor check 2026-12-22)
     reverse_mps: float = 0.023           # real backing speed at full lock on the pink mat (0x6E: 2.3 cm in 1 s)
+    white_reverse_mps: float = 0.045     # ... on the white mat 3.4-5.8 cm/s (camera pan, run 2026-12-23 11:50), the
+                                         # mean: timed at 2.3 cm/s it backed 9 cm instead of 5.5, its rear to the mat
+                                         # edge; at 0.055 a slow 3.4 cm/s reverse stalled a simulated hairpin
     reverse_m: float = 0.055             # back up this far (~23 degrees at right lock), less if a mat edge is behind ...
     reverse_min_m: float = 0.02          # ... not at all if less room than this
     reverse_max_s: float = 2.5           # ... and never longer than this (0.055 m at 0.023 m/s: 2.4 s)
@@ -446,6 +464,7 @@ class SimConfig:
     render_max_dist_m: float = 6.0
     race_duration_s: float = 60.0
     noise_std: float = 4.0               # per-frame camera noise (0 disables)
+    lens_shading: bool = False           # darken the picture's sides like the real lens (vision.dark.lens_shade)
 
 
 @dataclass
