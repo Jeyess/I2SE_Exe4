@@ -54,13 +54,14 @@ FPV Video Feed ──▶ Lane Center Detection ──▶ Control Loop (Wheel & S
 ## Repository Structure
 
 ```text
+├── assets/        # logo.png (web launcher header and favicon)
 ├── docs/          # SRS, simulation review, testing strategy, training & benchmarks, results
 ├── src/           # Vision (asphalt + mat detectors), path planner, control loop, car protocol, overlay, recorder,
 │                  #   main.py (command line) and launcher.py (web launcher)
 ├── sim/           # FPV simulator and its tracks
 ├── scripts/       # bench_test.py (interactive car bench test), probe_rtsp.py (read-only camera probe)
 ├── starter/       # Read-only course starter reference (WiFi FPV car control & sample videos)
-├── tests/         # pytest suite: 226 tests (185 for the car, 41 in test_launcher.py); test images in tests/data/
+├── tests/         # pytest suite: 228 tests (185 for the car, 43 in test_launcher.py); test images in tests/data/
 ├── recordings/    # Created by --record (original video, overlay video, CSV log); not tracked by git
 ├── launch_mac.command    # one-click web launcher, macOS
 ├── launch_windows.bat    # one-click web launcher, Windows
@@ -107,7 +108,7 @@ A local page that builds and runs the same `src/main.py` commands. It adds no de
 | Linux | `./launch_linux.sh`, or `sh launch_linux.sh` if the file lost its executable bit (e.g. from a ZIP) |
 | Any | `python src/launcher.py` (`--port 9000` = first port to try, `--no-browser`) |
 
-Each script uses `.venv`'s Python if it exists. Otherwise the macOS and Linux scripts use `python3`, then `python`; the Windows script uses `python`, then `python3`. The page opens at `http://127.0.0.1:8765`, or at the next free port of the 20 after it, or any free port. It only listens on this computer and every request needs the page's own token. It uses system fonts and inline icons only, so it works on the car's Wi-Fi without internet.
+Each script uses `.venv`'s Python if it exists. Otherwise the macOS and Linux scripts use `python3`, then `python`; the Windows script uses `python`, then `python3`. The page opens at `http://127.0.0.1:8765`, or at the next free port of the 20 after it, or any free port. It only listens on this computer and every request needs the page's own token. It uses system fonts, inline icons and the logo from `assets/logo.png` (served by the launcher itself, also as the favicon) only, so it works on the car's Wi-Fi without internet.
 
 - **Modes:** Live Race, Simulator (track `primary` / `unseen`, manual keyboard driving) and Video Replay (pick a video from `starter/video/` or `recordings/`, or type a path). Each tab has its own start button: **Start Live Race** (or **Start Dry Run**), **Run Simulator**, **Play Video**.
 - **Live defaults:** Speed *Race — 77% (Recommended, `0x95`)*; the other presets are *Safe / Slow — 68% (`0x93`)*, *Fast — 82% (`0x96`)*, or a custom byte from `0x84` to `0x9A`. Black line color, 60 s, recording on, Dry run off. The Simulator also defaults to 60 s; Video Replay plays the whole video unless a duration is set.
@@ -134,7 +135,7 @@ Each script uses `.venv`'s Python if it exists. Otherwise the macOS and Linux sc
 | Live mode with a local webcam instead of the car feed | `python src/main.py --mode live --camera 0` |
 | Web launcher (browser page, no typing) | `python src/launcher.py` |
 | Live, recording folder labelled (e.g. by mat) | `python src/main.py --mode live --max-throttle 0x95 --record --tag pink-v2` |
-| Test suite (226 tests) | `pytest -v` |
+| Test suite (228 tests) | `pytest -v` |
 
 **Kill switch:** `ESC`, `q` or `SPACE` sets `Speed = 0`, `Wheel = 50`, disconnects and flushes the recordings. In live mode the car is also stopped if the main loop sends no new command for 0.4 s (`car.command_timeout_s`), and the run ends if the video stream delivers no frame for 5 s.
 
@@ -192,9 +193,4 @@ Earlier build (8b2df85, lens shading, stopped-car planning, white-mat reverse ti
 - [x] Training, benchmarking, and testing strategy (`docs/testing_strategy.md`)
 - [ ] Recorded race runs (Original video + Overlay video + CSV logs)
 - [ ] Live class demo and final results summary (`docs/results.md`)
-
----
-
-## Team
-Ghost Crew
 

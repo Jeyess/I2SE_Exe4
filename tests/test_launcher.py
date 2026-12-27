@@ -293,3 +293,22 @@ def test_a_launcher_started_with_ctrl_c_ignored_still_lets_runs_be_interrupted()
         assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
     finally:
         signal.signal(signal.SIGINT, before)
+
+
+def test_logo_is_served_from_disk_as_png(server):
+    base, launcher, _ = server()
+    code, body = call(base, "/logo.png")                      # no token: the page loads it with <img>
+    assert code == 200 and body.startswith(b"\x89PNG\r\n\x1a\n")
+    req = urllib.request.Request(base + "/logo.png")
+    with urllib.request.urlopen(req, timeout=10) as r:
+        assert r.headers["Content-Type"] == "image/png"
+    code, page = call(base, "/")
+    assert b'<link rel="icon" type="image/png" href="/logo.png">' in page and b'<img src="/logo.png"' in page
+
+
+def test_a_missing_logo_is_a_404_and_the_page_keeps_its_own_icon(server, tmp_path):
+    base, launcher, _ = server()
+    launcher.logo = tmp_path / "no-logo.png"
+    assert call(base, "/logo.png")[0] == 404
+    code, page = call(base, "/")
+    assert code == 200 and b'id="logofallback"' in page

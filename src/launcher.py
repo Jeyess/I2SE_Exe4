@@ -281,6 +281,7 @@ class Launcher:
                  stop_timeout_s: float = 3.0):
         self.root, self.python, self.script = Path(root), python, script
         self.recordings = Path(recordings) if recordings else self.root / "recordings"
+        self.logo = self.root / "assets" / "logo.png"          # header picture and favicon (/logo.png)
         self.opener = opener
         self.runner = Runner(self.root, stop_timeout_s)
         self.token = secrets.token_urlsafe(16)
@@ -347,11 +348,11 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     # -- helpers ------------------------------------------------------------
-    def _send(self, code: int, body: bytes, kind: str) -> None:
+    def _send(self, code: int, body: bytes, kind: str, cache: str = "no-store") -> None:
         self.send_response(code)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
@@ -390,6 +391,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(403, {"error": "forbidden host"})
             page = PAGE.replace("__TOKEN__", json.dumps(self.launcher.token))
             return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
+        if url.path == "/logo.png":                        # from disk, so it works offline; no token (an <img>)
+            if not self._host_ok():
+                return self._json(403, {"error": "forbidden host"})
+            try:
+                logo = self.launcher.logo.read_bytes()
+            except OSError:
+                return self._json(404, {"error": "no logo"})   # the page falls back to its built-in icon
+            return self._send(200, logo, "image/png", cache="max-age=3600")
         if not url.path.startswith("/api/"):
             return self._json(404, {"error": "not found"})
         if not self._api_ok():
@@ -480,6 +489,7 @@ PAGE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Amazing Race Control Panel</title>
+<link rel="icon" type="image/png" href="/logo.png">
 <style>
   :root { --ink:#0f172a; --body:#334155; --muted:#64748b; --line:#e2e8f0; --field:#cbd5e1; --bg:#f1f5f9; --card:#fff;
           --accent:#2563eb; --accent-dark:#1d4ed8; --accent-soft:#eff6ff; --green:#059669; --green-soft:#ecfdf5;
@@ -492,13 +502,13 @@ PAGE = r"""<!DOCTYPE html>
 
   /* header */
   header { display:flex; align-items:center; gap:14px; padding:16px 28px; background:var(--card); border-bottom:1px solid var(--line); }
-  .logo { width:42px; height:42px; border-radius:12px; display:grid; place-items:center; color:#fff;
-          background:linear-gradient(135deg,#3b82f6,#1d4ed8); box-shadow:0 4px 12px rgba(37,99,235,.3); }
+  .logo { flex:none; width:44px; height:44px; display:grid; place-items:center; color:#fff; }
+  .logo img { width:100%; height:100%; object-fit:contain; transform:scale(1.3);   /* the shield fills 73 % of the PNG */
+              filter:drop-shadow(0 2px 4px rgba(15,23,42,.25)); }
+  .logo.fallback { border-radius:12px; background:linear-gradient(135deg,#3b82f6,#1d4ed8); box-shadow:0 4px 12px rgba(37,99,235,.3); }
   .logo svg.i { width:24px; height:24px; }
   header h1 { margin:0; font-size:19px; font-weight:800; letter-spacing:-.015em; line-height:1.2; }
   header .sub { display:flex; align-items:center; gap:8px; color:var(--muted); font-size:13.5px; }
-  .badge { display:inline-flex; align-items:center; padding:1px 8px; border-radius:999px; font-size:11.5px; font-weight:700;
-           letter-spacing:.02em; background:var(--accent-soft); color:var(--accent); }
   .pill { margin-left:auto; display:inline-flex; align-items:center; gap:9px; padding:8px 16px; border-radius:999px;
           font-weight:700; font-size:14px; background:#f1f5f9; color:#475569; border:1px solid var(--line);
           font-variant-numeric:tabular-nums; white-space:nowrap; }
@@ -635,10 +645,11 @@ PAGE = r"""<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="logo" aria-hidden="true"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/><path d="M12 14.5V21M9.6 11.3 3.3 9.6M14.4 11.3l6.3-1.7"/></svg></div>
+  <div class="logo" aria-hidden="true"><img src="/logo.png" alt=""
+       onerror="this.parentNode.classList.add('fallback'); document.getElementById('logofallback').hidden = false; this.remove()"><svg class="i" id="logofallback" viewBox="0 0 24 24" hidden><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/><path d="M12 14.5V21M9.6 11.3 3.3 9.6M14.4 11.3l6.3-1.7"/></svg></div>
   <div>
     <h1>The Amazing Race</h1>
-    <div class="sub">Autonomous RC Car Control Panel <span class="badge">Ghost Crew</span></div>
+    <div class="sub">Autonomous RC Car Control Panel</div>
   </div>
   <div id="pill" class="pill" role="status" aria-live="polite"><span class="dot"></span><span id="pilltext">Idle</span></div>
 </header>
