@@ -1,5 +1,6 @@
 import csv
 import os
+import re
 
 import cv2
 import numpy as np
@@ -7,7 +8,7 @@ import pytest
 
 from src.config import RecorderConfig
 from src.overlay import render_overlay
-from src.recorder import CSV_HEADER, RaceRecorder
+from src.recorder import CSV_HEADER, RaceRecorder, run_tag, safe_label
 from src.vision import LaneEstimate
 
 
@@ -87,3 +88,18 @@ def test_overlay_scales_polyline_to_full_resolution():
     out = render_overlay(frame, est, 50, 50)
     b, g, r = out[900, 960]           # (320, 300) * 3
     assert g > 200 and r > 200 and b < 80
+
+
+def test_folder_names_are_readable_and_safe(tmp_path):
+    assert run_tag("live", "pink-v2", 0x96) == "live_pink-v2_0x96"
+    assert run_tag("live", None, 0x95) == "live_0x95"
+    assert run_tag("video") == "video"
+    assert safe_label(" ../white mat: v3 ") == "white-mat-v3"
+    assert safe_label("a" * 60) == "a" * 40
+    cfg = RecorderConfig(root_dir=str(tmp_path))
+    first = RaceRecorder(25, (320, 180), tag="live_0x96", cfg=cfg)
+    second = RaceRecorder(25, (320, 180), tag="live_0x96", cfg=cfg)     # same minute: no overwrite
+    first.close(), second.close()
+    name = os.path.basename(first.out_dir)
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}_live_0x96", name)
+    assert second.out_dir == first.out_dir + "_2"
