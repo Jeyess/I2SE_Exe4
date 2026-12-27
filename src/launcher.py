@@ -479,134 +479,253 @@ PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Amazing Race Launcher</title>
+<title>Amazing Race Control Panel</title>
 <style>
-  :root { --ink:#111827; --muted:#6b7280; --line:#e5e7eb; --bg:#f6f7f9; --card:#fff; --accent:#2563eb;
-          --green:#059669; --amber:#d97706; --red:#dc2626; }
-  * { box-sizing: border-box; }
-  body { margin:0; font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--bg); }
-  header { display:flex; align-items:center; gap:16px; padding:18px 28px; background:var(--card); border-bottom:1px solid var(--line); }
-  header h1 { margin:0; font-size:20px; font-weight:800; letter-spacing:-.01em; }
-  header .sub { color:var(--muted); font-size:13px; }
-  .pill { margin-left:auto; display:inline-flex; align-items:center; gap:8px; padding:6px 14px; border-radius:999px;
-          font-weight:700; font-size:14px; background:#f3f4f6; color:#374151; }
-  .pill .dot { width:10px; height:10px; border-radius:50%; background:#9ca3af; }
-  .pill.running { background:#ecfdf5; color:var(--green); } .pill.running .dot { background:var(--green); animation:pulse 1.2s infinite; }
-  .pill.stopping { background:#fffbeb; color:var(--amber); } .pill.stopping .dot { background:var(--amber); }
-  @keyframes pulse { 50% { opacity:.3; } }
-  main { display:grid; grid-template-columns: minmax(340px, 440px) 1fr; gap:20px; padding:20px 28px; }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:20px; }
-  .card h2 { margin:0 0 14px; font-size:15px; font-weight:800; text-transform:uppercase; letter-spacing:.04em; color:#374151; }
-  .modes { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; background:#f3f4f6; padding:5px; border-radius:12px; margin-bottom:18px; }
-  .modes button { border:0; background:transparent; padding:10px 6px; border-radius:9px; font:inherit; font-weight:700; color:#4b5563; cursor:pointer; }
-  .modes button.on { background:var(--card); color:var(--ink); box-shadow:0 1px 3px rgba(0,0,0,.12); }
-  .field { margin-bottom:14px; }
-  .field > label { display:block; font-weight:700; font-size:13px; margin-bottom:6px; }
-  .field .hint { color:var(--muted); font-size:12px; margin-top:4px; }
-  input[type=text], input[type=number], select { width:100%; padding:9px 11px; border:1px solid #d1d5db; border-radius:9px; font:inherit; background:#fff; }
-  input:focus, select:focus { outline:2px solid #bfdbfe; border-color:var(--accent); }
-  .row { display:flex; gap:10px; } .row > * { flex:1; }
-  .checks label { display:flex; align-items:center; gap:8px; font-weight:600; margin:6px 0; cursor:pointer; }
-  .preview { font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; background:#f8fafc; border:1px solid var(--line);
-             border-radius:9px; padding:10px 12px; word-break:normal; overflow-wrap:anywhere; min-height:44px; }
-  .preview.bad { color:var(--red); background:#fef2f2; border-color:#fecaca; font-family:inherit; }
-  .actions { display:flex; gap:10px; margin-top:16px; }
-  .btn { border:0; border-radius:11px; padding:13px 16px; font:inherit; font-weight:800; cursor:pointer; }
+  :root { --ink:#0f172a; --body:#334155; --muted:#64748b; --line:#e2e8f0; --field:#cbd5e1; --bg:#f1f5f9; --card:#fff;
+          --accent:#2563eb; --accent-dark:#1d4ed8; --accent-soft:#eff6ff; --green:#059669; --green-soft:#ecfdf5;
+          --amber:#b45309; --amber-soft:#fffbeb; --red:#dc2626; --red-dark:#b91c1c;
+          --radius:12px; --control-h:42px; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+         color:var(--ink); background:var(--bg); -webkit-font-smoothing:antialiased; }
+  svg.i { width:18px; height:18px; flex:none; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
+
+  /* header */
+  header { display:flex; align-items:center; gap:14px; padding:16px 28px; background:var(--card); border-bottom:1px solid var(--line); }
+  .logo { width:42px; height:42px; border-radius:12px; display:grid; place-items:center; color:#fff;
+          background:linear-gradient(135deg,#3b82f6,#1d4ed8); box-shadow:0 4px 12px rgba(37,99,235,.3); }
+  .logo svg.i { width:24px; height:24px; }
+  header h1 { margin:0; font-size:19px; font-weight:800; letter-spacing:-.015em; line-height:1.2; }
+  header .sub { display:flex; align-items:center; gap:8px; color:var(--muted); font-size:13.5px; }
+  .badge { display:inline-flex; align-items:center; padding:1px 8px; border-radius:999px; font-size:11.5px; font-weight:700;
+           letter-spacing:.02em; background:var(--accent-soft); color:var(--accent); }
+  .pill { margin-left:auto; display:inline-flex; align-items:center; gap:9px; padding:8px 16px; border-radius:999px;
+          font-weight:700; font-size:14px; background:#f1f5f9; color:#475569; border:1px solid var(--line);
+          font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .pill .dot { width:9px; height:9px; border-radius:50%; background:#94a3b8; }
+  .pill.running { background:var(--green-soft); color:var(--green); border-color:#a7f3d0; }
+  .pill.running .dot { background:var(--green); animation:pulse 1.2s infinite; }
+  .pill.stopping { background:var(--amber-soft); color:var(--amber); border-color:#fde68a; }
+  .pill.stopping .dot { background:#f59e0b; animation:pulse .6s infinite; }
+  @keyframes pulse { 50% { opacity:.25; } }
+
+  /* layout */
+  main { display:grid; grid-template-columns:minmax(360px,460px) 1fr; gap:22px; padding:22px 28px 32px; max-width:1500px; margin:0 auto; }
+  @media (max-width:960px) { main { grid-template-columns:1fr; } header { flex-wrap:wrap; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:22px; box-shadow:0 1px 2px rgba(15,23,42,.04); }
+  .card-title { display:flex; align-items:center; gap:10px; margin-bottom:14px; }
+  .card-title h2 { margin:0; font-size:13px; font-weight:800; text-transform:uppercase; letter-spacing:.06em; color:var(--body); }
+  .card-title .meta { color:var(--muted); font-size:13px; }
+  .card-title .sp { flex:1; }
+  .right { display:flex; flex-direction:column; gap:22px; min-width:0; }
+
+  /* mode tabs */
+  .tabs { display:grid; grid-template-columns:repeat(3,1fr); gap:4px; padding:4px; margin-bottom:20px;
+          background:#f1f5f9; border:1px solid var(--line); border-radius:14px; }
+  .tabs button { display:flex; flex-direction:column; align-items:center; gap:4px; border:0; background:transparent;
+                 padding:10px 6px 9px; border-radius:10px; font:inherit; font-size:14px; font-weight:700; color:var(--muted);
+                 cursor:pointer; transition:background .15s, color .15s, box-shadow .15s; }
+  .tabs button svg.i { width:22px; height:22px; }
+  .tabs button:hover { color:var(--ink); background:rgba(255,255,255,.6); }
+  .tabs button.on { background:var(--card); color:var(--accent); box-shadow:0 1px 3px rgba(15,23,42,.12), inset 0 -2px 0 var(--accent); }
+  .tabs button:focus-visible { outline:3px solid #bfdbfe; outline-offset:1px; }
+
+  /* fields */
+  .field { margin-bottom:16px; }
+  .field > label, .label { display:block; font-weight:700; font-size:13.5px; margin-bottom:6px; color:var(--ink); }
+  .hint { color:var(--muted); font-size:12.5px; margin-top:5px; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .control { display:block; width:100%; height:var(--control-h); padding:0 12px; font:inherit; font-size:15px; color:var(--ink);
+             background-color:#fff; border:1px solid var(--field); border-radius:10px; transition:border-color .15s, box-shadow .15s; }
+  .control::placeholder { color:#94a3b8; }
+  .control:hover { border-color:#94a3b8; }
+  .control:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 3px rgba(37,99,235,.18); }
+  select.control { -webkit-appearance:none; -moz-appearance:none; appearance:none; padding-right:38px; cursor:pointer;
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M5 7.5l5 5 5-5' fill='none' stroke='%2364748b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat:no-repeat; background-position:right 12px center; background-size:16px; }
+  .stack > * + * { margin-top:8px; }
+
+  /* toggle switches */
+  .toggles { display:flex; flex-direction:column; gap:4px; margin:4px 0 18px; }
+  .switch { display:flex; align-items:center; gap:12px; padding:8px 10px; margin:0 -10px; border-radius:10px; cursor:pointer; }
+  .switch:hover { background:#f8fafc; }
+  .switch input { position:absolute; opacity:0; width:1px; height:1px; }
+  .switch .track { position:relative; flex:none; width:40px; height:24px; border-radius:999px; background:#cbd5e1; transition:background .18s; }
+  .switch .track::after { content:""; position:absolute; top:3px; left:3px; width:18px; height:18px; border-radius:50%; background:#fff;
+                          box-shadow:0 1px 3px rgba(15,23,42,.3); transition:transform .18s; }
+  .switch input:checked + .track { background:var(--accent); }
+  .switch input:checked + .track::after { transform:translateX(16px); }
+  .switch input:focus-visible + .track { box-shadow:0 0 0 3px rgba(37,99,235,.3); }
+  .switch .text { display:flex; flex-direction:column; line-height:1.3; }
+  .switch .text b { font-size:14.5px; font-weight:700; }
+  .switch .text small { color:var(--muted); font-size:12.5px; }
+
+  /* actions */
+  .formerror { display:flex; gap:8px; align-items:flex-start; padding:10px 12px; margin-bottom:12px; border-radius:10px;
+               background:#fef2f2; border:1px solid #fecaca; color:var(--red-dark); font-size:13.5px; font-weight:600; }
+  .actions { display:grid; grid-template-columns:1fr 1.15fr; gap:10px; }
+  .btn { display:inline-flex; align-items:center; justify-content:center; gap:8px; height:50px; padding:0 16px; border:0;
+         border-radius:var(--radius); font:inherit; font-size:15px; font-weight:800; cursor:pointer; white-space:nowrap;
+         transition:background .15s, box-shadow .15s, transform .05s; }
+  .btn:active:not(:disabled) { transform:translateY(1px); }
   .btn:disabled { opacity:.45; cursor:not-allowed; }
-  .start { flex:1; background:var(--accent); color:#fff; }
-  .stop { flex:1.3; background:var(--red); color:#fff; font-size:16px; letter-spacing:.03em; box-shadow:0 4px 14px rgba(220,38,38,.35); }
-  .stop:not(:disabled):hover { background:#b91c1c; }
-  .warn { margin-top:12px; padding:10px 12px; border-radius:9px; background:#fffbeb; border:1px solid #fde68a; font-size:13px; }
-  .right { display:flex; flex-direction:column; gap:20px; min-width:0; }
-  .console { height:360px; overflow:auto; margin:0; padding:12px 14px; border-radius:10px; background:#f8fafc; border:1px solid var(--line);
-             font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; white-space:pre-wrap; word-break:break-word; }
-  .console .sys { color:var(--accent); font-weight:700; }
-  .bar { display:flex; align-items:center; gap:10px; margin-bottom:10px; } .bar h2 { margin:0; }
-  .bar .meta { color:var(--muted); font-size:13px; } .bar .sp { flex:1; }
-  .small { border:1px solid #d1d5db; background:#fff; border-radius:8px; padding:6px 11px; font:inherit; font-size:13px; font-weight:700; cursor:pointer; }
-  table { width:100%; border-collapse:collapse; font-size:13.5px; }
-  td { padding:8px 6px; border-top:1px solid var(--line); vertical-align:middle; }
-  td.name { font-weight:700; word-break:break-all; } td.dim { color:var(--muted); white-space:nowrap; }
-  .empty { color:var(--muted); font-size:14px; }
+  .btn:focus-visible { outline:3px solid #bfdbfe; outline-offset:2px; }
+  .start { background:var(--accent); color:#fff; box-shadow:0 4px 12px rgba(37,99,235,.28); }
+  .start:not(:disabled):hover { background:var(--accent-dark); }
+  .start.live { background:#0f172a; box-shadow:0 4px 12px rgba(15,23,42,.25); }
+  .start.live:not(:disabled):hover { background:#1e293b; }
+  .stop { background:var(--red); color:#fff; letter-spacing:.02em; box-shadow:0 4px 14px rgba(220,38,38,.35); }
+  .stop:not(:disabled):hover { background:var(--red-dark); }
+  .stop:disabled { background:#fca5a5; box-shadow:none; opacity:1; }
+  .btn svg.i { width:16px; height:16px; }
+
+  /* CLI disclosure */
+  details.cli { margin-top:14px; border:1px solid var(--line); border-radius:var(--radius); background:#f8fafc; }
+  details.cli summary { display:flex; align-items:center; gap:8px; padding:10px 14px; cursor:pointer; list-style:none;
+                        font-size:13.5px; font-weight:700; color:var(--body); user-select:none; }
+  details.cli summary::-webkit-details-marker { display:none; }
+  details.cli summary .chev { margin-left:auto; transition:transform .18s; color:var(--muted); }
+  details.cli[open] summary .chev { transform:rotate(180deg); }
+  details.cli summary:hover { color:var(--ink); }
+  details.cli summary:focus-visible { outline:3px solid #bfdbfe; border-radius:var(--radius); }
+  .preview { margin:0 14px 14px; padding:10px 12px; border-radius:10px; background:#fff; border:1px solid var(--line);
+             font:13px/1.55 var(--mono); color:var(--ink); word-break:normal; overflow-wrap:anywhere; min-height:42px; }
+  .preview.bad { color:var(--red-dark); background:#fef2f2; border-color:#fecaca; font-family:inherit; }
+  .note { display:flex; gap:10px; margin-top:14px; padding:11px 13px; border-radius:var(--radius); font-size:13px; line-height:1.45;
+          background:var(--amber-soft); border:1px solid #fde68a; color:#78350f; }
+  .note svg.i { color:#d97706; margin-top:1px; }
+  kbd { font:12px var(--mono); padding:1px 5px; border:1px solid #e5d5a0; border-bottom-width:2px; border-radius:5px; background:#fff; }
+
+  /* console */
+  .console { height:380px; overflow:auto; margin:0; padding:14px 16px; border-radius:var(--radius); background:#0f172a; color:#e2e8f0;
+             font:12.5px/1.6 var(--mono); white-space:pre-wrap; word-break:normal; overflow-wrap:anywhere; }
+  .console .sys { color:#93c5fd; font-weight:700; }
+  .console .err { color:#fca5a5; }
+  .quick { height:380px; display:flex; flex-direction:column; justify-content:center; gap:14px; padding:24px 28px;
+           border-radius:var(--radius); border:1.5px dashed var(--field); background:#f8fafc; }
+  .quick h3 { margin:0; font-size:17px; font-weight:800; }
+  .quick p { margin:0; color:var(--muted); font-size:14px; }
+  .steps { list-style:none; margin:6px 0 0; padding:0; display:flex; flex-direction:column; gap:12px; }
+  .steps li { display:flex; align-items:flex-start; gap:12px; }
+  .steps .n { flex:none; width:28px; height:28px; border-radius:50%; display:grid; place-items:center; font-weight:800; font-size:14px;
+              background:var(--accent-soft); color:var(--accent); border:1px solid #bfdbfe; }
+  .steps b { display:block; font-size:15px; }
+  .steps span { color:var(--muted); font-size:13.5px; }
+  .ghost { display:inline-flex; align-items:center; gap:6px; height:32px; padding:0 12px; border:1px solid var(--field); background:#fff;
+           border-radius:9px; font:inherit; font-size:13px; font-weight:700; color:var(--body); cursor:pointer; }
+  .ghost:hover:not(:disabled) { border-color:#94a3b8; color:var(--ink); background:#f8fafc; }
+  .ghost:disabled { opacity:.5; cursor:not-allowed; }
+  .ghost svg.i { width:15px; height:15px; }
+
+  /* recordings */
+  .recs { display:flex; flex-direction:column; }
+  .rec { display:grid; grid-template-columns:1fr auto; align-items:center; gap:12px; padding:11px 10px; margin:0 -10px;
+         border-radius:10px; border-top:1px solid var(--line); transition:background .12s; }
+  .rec:first-child { border-top:0; }
+  .rec:hover { background:#f8fafc; }
+  .rec .name { font:600 13.5px/1.35 var(--mono); color:var(--ink); overflow-wrap:anywhere; }
+  .rec .info { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:4px; color:var(--muted); font-size:12.5px; }
+  .tag { display:inline-flex; align-items:center; padding:1px 8px; border-radius:999px; font-size:11.5px; font-weight:700; letter-spacing:.02em; }
+  .tag.live { background:#fee2e2; color:#b91c1c; } .tag.dry { background:#fef3c7; color:#92400e; }
+  .tag.sim { background:#dbeafe; color:#1d4ed8; } .tag.video { background:#ede9fe; color:#6d28d9; }
+  .tag.cap, .tag.label { background:#f1f5f9; color:#475569; }
+  .empty { padding:18px; text-align:center; color:var(--muted); font-size:14px; border:1.5px dashed var(--line); border-radius:var(--radius); }
   [hidden] { display:none !important; }
 </style>
 </head>
 <body>
 <header>
-  <div><h1>The Amazing Race &mdash; Launcher</h1><div class="sub">Builds and runs <code>src/main.py</code> on this computer</div></div>
-  <div id="pill" class="pill"><span class="dot"></span><span id="pilltext">Idle</span></div>
+  <div class="logo" aria-hidden="true"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/><path d="M12 14.5V21M9.6 11.3 3.3 9.6M14.4 11.3l6.3-1.7"/></svg></div>
+  <div>
+    <h1>The Amazing Race</h1>
+    <div class="sub">Autonomous RC Car Control Panel <span class="badge">Ghost Crew</span></div>
+  </div>
+  <div id="pill" class="pill" role="status" aria-live="polite"><span class="dot"></span><span id="pilltext">Idle</span></div>
 </header>
 <main>
   <section class="card">
-    <div class="modes" id="modes">
-      <button data-mode="live">Live Race</button>
-      <button data-mode="sim">Simulator</button>
-      <button data-mode="video">Video Replay</button>
+    <div class="tabs" id="modes" role="tablist">
+      <button data-mode="live" role="tab"><svg class="i" viewBox="0 0 24 24"><path d="M2 8.8a15 15 0 0 1 20 0M5.2 12.3a10 10 0 0 1 13.6 0M8.5 15.7a5 5 0 0 1 7 0"/><circle cx="12" cy="19.2" r="1.1" fill="currentColor" stroke="none"/></svg>Live Race</button>
+      <button data-mode="sim" role="tab"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>Simulator</button>
+      <button data-mode="video" role="tab"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M10 9.3v5.4l4.6-2.7z" fill="currentColor"/></svg>Video Replay</button>
     </div>
 
     <div class="field" data-for="sim">
       <label for="track">Track</label>
-      <select id="track"><option value="primary">primary</option><option value="unseen">unseen (generalization)</option></select>
+      <select id="track" class="control"><option value="primary">Primary track</option><option value="unseen">Unseen track (generalization test)</option></select>
     </div>
-    <div class="field" data-for="video">
+    <div class="field stack" data-for="video">
       <label for="video">Video file</label>
-      <input type="text" id="video" placeholder="starter/video/....mp4 or a full path">
-      <select id="videopick" style="margin-top:6px"><option value="">Pick a local video&hellip;</option></select>
+      <select id="videopick" class="control"><option value="">Pick a recorded video&hellip;</option></select>
+      <input type="text" id="video" class="control" placeholder="or type a path, e.g. starter/video/clip.mp4">
     </div>
-    <div class="field" data-for="live">
-      <label for="throttle">Max throttle (<code>--max-throttle</code>)</label>
-      <select id="throttle">
-        <option value="0x95">0x95 (Verified Race &mdash; 77%)</option>
-        <option value="0x93">0x93 (Slow / Safe &mdash; 68%)</option>
-        <option value="0x96">0x96 (Fast &mdash; 82%)</option>
-        <option value="custom">Custom&hellip;</option>
+    <div class="field stack" data-for="live">
+      <label for="throttle">Speed</label>
+      <select id="throttle" class="control">
+        <option value="0x95">Race &mdash; 77% (Recommended, 0x95)</option>
+        <option value="0x93">Safe / Slow &mdash; 68% (0x93)</option>
+        <option value="0x96">Fast &mdash; 82% (0x96)</option>
+        <option value="custom">Custom hex&hellip;</option>
       </select>
-      <input type="text" id="throttlecustom" placeholder="e.g. 0x94 (0x84 to 0x9A)" style="margin-top:6px" hidden>
+      <input type="text" id="throttlecustom" class="control" placeholder="Throttle byte from 0x84 to 0x9A, e.g. 0x94" hidden>
     </div>
     <div class="row">
       <div class="field">
         <label for="line">Line color</label>
-        <select id="line"><option value="auto">auto (detect)</option><option value="black">black (mats)</option><option value="white">white (asphalt)</option></select>
+        <select id="line" class="control"><option value="auto">Auto-detect</option><option value="black">Black (mats)</option><option value="white">White (asphalt)</option></select>
       </div>
       <div class="field">
         <label for="duration">Duration (s)</label>
-        <input type="number" id="duration" min="1" step="1" placeholder="whole video">
+        <input type="number" id="duration" class="control" min="1" step="1" placeholder="60">
       </div>
     </div>
     <div class="field">
-      <label for="tag">Tag (optional, names the recording folder)</label>
-      <input type="text" id="tag" placeholder="e.g. pink-v2" maxlength="40">
-    </div>
-    <div class="field checks">
-      <label><input type="checkbox" id="record"> Record (original video, overlay video, CSV)</label>
-      <label data-for="live"><input type="checkbox" id="dryrun"> Dry run (video and vision only, no commands to the car)</label>
-      <label data-for="live sim"><input type="checkbox" id="window" checked> Show the video window</label>
-      <label data-for="sim"><input type="checkbox" id="manual"> Manual keyboard driving (WASD / arrows)</label>
-      <label data-for="video"><input type="checkbox" id="overlay" checked> Show the overlay window</label>
+      <label for="tag">Run name <span style="color:var(--muted);font-weight:600">(optional)</span></label>
+      <input type="text" id="tag" class="control" placeholder="e.g. pink-v2" maxlength="40">
+      <div class="hint">Added to the recording's folder name.</div>
     </div>
 
-    <div class="field">
-      <label>Command preview</label>
-      <div id="preview" class="preview"></div>
+    <div class="toggles">
+      <label class="switch"><input type="checkbox" id="record"><span class="track"></span>
+        <span class="text"><b>Record</b><small>Save the camera video, the overlay video and a CSV log</small></span></label>
+      <label class="switch" data-for="live"><input type="checkbox" id="dryrun"><span class="track"></span>
+        <span class="text"><b>Dry run</b><small>Camera and vision only &mdash; the car never moves</small></span></label>
+      <label class="switch" data-for="live sim"><input type="checkbox" id="window" checked><span class="track"></span>
+        <span class="text"><b>Show the video window</b><small>Watch the car's view while it drives</small></span></label>
+      <label class="switch" data-for="sim"><input type="checkbox" id="manual"><span class="track"></span>
+        <span class="text"><b>Manual keyboard driving</b><small>Steer yourself with WASD or the arrow keys</small></span></label>
+      <label class="switch" data-for="video"><input type="checkbox" id="overlay" checked><span class="track"></span>
+        <span class="text"><b>Show the overlay window</b><small>Lane line and wheel / speed on the video</small></span></label>
     </div>
+
+    <div class="formerror" id="formerror" hidden><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5M12 16.2v.3"/></svg><span id="formerrortext"></span></div>
     <div class="actions">
-      <button class="btn start" id="start">&#9654; Start</button>
-      <button class="btn stop" id="stop" disabled>&#9632; EMERGENCY STOP</button>
+      <button class="btn start" id="start"><svg class="i" viewBox="0 0 24 24"><path d="M7 4.5v15l12.5-7.5z" fill="currentColor" stroke="none"/></svg><span id="startlabel">Start</span></button>
+      <button class="btn stop" id="stop" disabled><svg class="i" viewBox="0 0 24 24"><rect x="5.5" y="5.5" width="13" height="13" rx="2" fill="currentColor" stroke="none"/></svg>EMERGENCY STOP</button>
     </div>
-    <div class="warn" data-for="live" id="livewarn">Live Race drives the real car over its WiFi. Put it on the mat and keep the
-      stop button (or <b>Esc</b> on this page, or ESC / q / SPACE in the video window) ready.</div>
+    <details class="cli" id="cli">
+      <summary><svg class="i" viewBox="0 0 24 24"><path d="M4.5 17l5.5-5-5.5-5M12.5 18.5h7"/></svg>Show CLI command
+        <svg class="i chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></summary>
+      <div id="preview" class="preview"></div>
+    </details>
+    <div class="note" data-for="live"><svg class="i" viewBox="0 0 24 24"><path d="M12 3.5 2.5 20h19z"/><path d="M12 10v4.5M12 17.3v.2"/></svg>
+      <div>Live Race drives the real car over its Wi-Fi. Keep <b>EMERGENCY STOP</b> within reach &mdash; or press <kbd>Esc</kbd> on this page,
+      or <kbd>Esc</kbd> / <kbd>Q</kbd> / <kbd>Space</kbd> in the video window.</div></div>
   </section>
 
   <section class="right">
     <div class="card">
-      <div class="bar"><h2>Console</h2><span class="meta" id="runmeta"></span><span class="sp"></span>
-        <button class="small" id="clear">Clear</button></div>
-      <pre class="console" id="console"></pre>
+      <div class="card-title"><h2>Console</h2><span class="meta" id="runmeta"></span><span class="sp"></span>
+        <button class="ghost" id="clear"><svg class="i" viewBox="0 0 24 24"><path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5"/></svg>Clear</button></div>
+      <div class="quick" id="quick">
+        <h3 id="quicktitle">Quick start</h3>
+        <ol class="steps" id="quicksteps"></ol>
+      </div>
+      <pre class="console" id="console" hidden></pre>
     </div>
     <div class="card">
-      <div class="bar"><h2>Recordings</h2><span class="meta" id="recmeta"></span><span class="sp"></span>
-        <button class="small" id="openroot">Open recordings folder</button></div>
+      <div class="card-title"><h2>Recordings</h2><span class="meta" id="recmeta"></span><span class="sp"></span>
+        <button class="ghost" id="openroot"><svg class="i" viewBox="0 0 24 24"><path d="M3 7.5A2 2 0 0 1 5 5.5h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Open recordings folder</button></div>
       <div id="recs" class="empty">Loading&hellip;</div>
     </div>
   </section>
@@ -614,12 +733,27 @@ PAGE = r"""<!DOCTYPE html>
 <script>
 const TOKEN = __TOKEN__;
 const $ = id => document.getElementById(id);
+const FOLDER = '<svg class="i" viewBox="0 0 24 24"><path d="M3 7.5A2 2 0 0 1 5 5.5h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
 const DEFAULTS = {
   live:  {line:"black", duration:"60", record:true,  throttle:"0x95", dryrun:false, window:true},
   sim:   {line:"auto",  duration:"60", record:false, manual:false, window:true},
   video: {line:"auto",  duration:"",   record:false, overlay:true},
 };
-let mode = "live", next = 0, state = "idle", lastState = "";
+const QUICK = {
+  live: ["Get ready for a live race", [
+    ["Connect to the car's Wi-Fi", "Join the car's network on this computer."],
+    ["Place the car on the mat", "Point it along the lane, wheels inside the lines."],
+    ["Click Start Live Race", "Try a Dry run first to check the camera and the lane line."]]],
+  sim: ["Try the simulator", [
+    ["Pick a track", "Primary, or Unseen to test on a layout the car has never seen."],
+    ["Choose how to drive", "Autonomous by default, or switch on Manual keyboard driving."],
+    ["Click Run Simulator", "A window shows the car's camera with the overlay."]]],
+  video: ["Replay a recorded drive", [
+    ["Pick a video", "A starter clip, or the camera video of an earlier run."],
+    ["Keep the overlay window on", "It draws the detected lane line and the wheel / speed."],
+    ["Click Play Video", "Leave Duration empty to play the whole video."]]],
+};
+let mode = "live", next = 0, state = "idle", lastState = "", startedAt = null, runTotal = null, previewOk = false;
 
 async function api(path, body) {
   const opt = {headers: {"X-Launcher-Token": TOKEN}};
@@ -639,9 +773,16 @@ function options() {
           manual: $("manual").checked, show_overlay: $("overlay").checked};
 }
 
+function startLabel() {
+  if (mode === "live") return $("dryrun").checked ? "Start Dry Run" : "Start Live Race";
+  return mode === "sim" ? "Run Simulator" : "Play Video";
+}
+
 function setMode(m) {
   mode = m;
-  document.querySelectorAll("#modes button").forEach(b => b.classList.toggle("on", b.dataset.mode === m));
+  document.querySelectorAll("#modes button").forEach(b => {
+    b.classList.toggle("on", b.dataset.mode === m); b.setAttribute("aria-selected", b.dataset.mode === m);
+  });
   document.querySelectorAll("[data-for]").forEach(el => el.hidden = !el.dataset.for.split(" ").includes(m));
   const d = DEFAULTS[m];
   $("line").value = d.line; $("duration").value = d.duration; $("record").checked = d.record;
@@ -650,52 +791,80 @@ function setMode(m) {
   if ("window" in d) $("window").checked = d.window;
   if ("manual" in d) $("manual").checked = d.manual;
   if ("overlay" in d) $("overlay").checked = d.overlay;
-  $("duration").placeholder = m === "video" ? "whole video" : "60";
+  $("duration").placeholder = m === "video" ? "Whole video" : "60";
+  const [title, steps] = QUICK[m];
+  $("quicktitle").textContent = title;
+  $("quicksteps").replaceChildren(...steps.map(([head, text], i) => {
+    const li = document.createElement("li");
+    li.innerHTML = '<span class="n"></span><div><b></b><span></span></div>';
+    li.querySelector(".n").textContent = i + 1; li.querySelector("b").textContent = head;
+    li.querySelector("div span").textContent = text;
+    return li;
+  }));
   preview();
 }
 
-let previewTimer = null, previewOk = false;
+let previewTimer = null;
 function preview() {
+  render();
   clearTimeout(previewTimer);
   previewTimer = setTimeout(async () => {
     try {
       const d = await api("/api/preview", options());
       $("preview").textContent = d.command; $("preview").classList.remove("bad"); previewOk = true;
+      $("formerror").hidden = true;
     } catch (e) {
       $("preview").textContent = e.message; $("preview").classList.add("bad"); previewOk = false;
+      $("formerrortext").textContent = e.message.charAt(0).toUpperCase() + e.message.slice(1); $("formerror").hidden = false;
     }
     render();
   }, 120);
 }
 
+function clock(s) {
+  s = Math.max(0, Math.floor(s));
+  return s < 600 ? s + "s" : Math.floor(s / 60) + "m " + String(s % 60).padStart(2, "0") + "s";
+}
+
 function render() {
-  const pill = $("pill");
-  pill.className = "pill " + state;
-  $("pilltext").textContent = {idle:"Idle", running:"Running", stopping:"Stopping"}[state] || state;
+  $("pill").className = "pill " + state;
+  let text = {idle: "Idle", running: "Running", stopping: "Stopping\u2026"}[state] || state;
+  if (state === "running" && startedAt) {
+    text += " \u00b7 " + clock(Date.now() / 1000 - startedAt) + (runTotal ? " / " + clock(runTotal) : "");
+  }
+  $("pilltext").textContent = text;
+  $("startlabel").textContent = startLabel();
+  $("start").classList.toggle("live", mode === "live" && !$("dryrun").checked);
   $("start").disabled = state !== "idle" || !previewOk;
   $("stop").disabled = state === "idle";
+  const empty = $("console").childNodes.length === 0 && state === "idle";
+  $("quick").hidden = !empty; $("console").hidden = empty;
 }
 
 function addLines(lines) {
+  if (!lines.length) return;
   const box = $("console");
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  const atBottom = box.hidden || box.scrollHeight - box.scrollTop - box.clientHeight < 40;
   for (const line of lines) {
     const div = document.createElement("div");
     if (line.startsWith("[launcher]") || line.startsWith("$ ")) div.className = "sys";
+    else if (/Traceback|Error|error:|WARNING/.test(line)) div.className = "err";
     div.textContent = line;
     box.appendChild(div);
   }
   while (box.childNodes.length > 3000) box.removeChild(box.firstChild);
+  render();
   if (atBottom) box.scrollTop = box.scrollHeight;
 }
 
 async function poll() {
   try {
     const s = await api("/api/status?since=" + next);
-    next = s.next; state = s.state; addLines(s.lines);
+    next = s.next; state = s.state; startedAt = s.state === "idle" ? null : s.started;
+    addLines(s.lines);
     $("runmeta").textContent = s.state !== "idle" ? "pid " + s.pid
       : (s.exit_code !== null ? "last run exited with code " + s.exit_code : "");
-    if (lastState && lastState !== "idle" && state === "idle") loadRecordings();
+    if (lastState && lastState !== "idle" && state === "idle") { runTotal = null; loadRecordings(); }
     lastState = state; render();
   } catch (e) { $("runmeta").textContent = "launcher not reachable: " + e.message; }
   setTimeout(poll, state === "idle" ? 1000 : 300);
@@ -705,8 +874,12 @@ async function start() {
   const o = options();
   if (o.mode === "live" && !o.dry_run &&
       !confirm("Start a LIVE race? The real car will drive (max throttle " + (o.max_throttle || "default") + ").")) return;
-  try { await api("/api/start", o); state = "running"; render(); }
-  catch (e) { alert("Could not start: " + e.message); }
+  try {
+    await api("/api/start", o);
+    state = "running"; startedAt = Date.now() / 1000;
+    runTotal = o.duration ? Number(o.duration) : (o.mode === "video" ? null : 60);
+    render();
+  } catch (e) { alert("Could not start: " + e.message); }
 }
 
 async function emergencyStop() {
@@ -715,32 +888,55 @@ async function emergencyStop() {
   catch (e) { alert("Stop failed: " + e.message); }
 }
 
+function runTags(name) {
+  const tags = [], low = name.toLowerCase();
+  if (/(^|_)live_dryrun(_|$)/.test(low)) tags.push(["Dry run", "dry"]);
+  else if (/(^|_)live(_|$)/.test(low)) tags.push(["Live", "live"]);
+  const sim = low.match(/(^|_)sim_([a-z0-9-]+)/);
+  if (sim) tags.push(["Sim", "sim"], [sim[2], "label"]);
+  if (/(^|_)video(_|$)/.test(low)) tags.push(["Video", "video"]);
+  const cap = name.match(/_(0x[0-9a-fA-F]{2})(_\d+)?$/);
+  if (cap) tags.push([cap[1], "cap"]);
+  return tags;
+}
+
 async function loadRecordings() {
   try {
     const d = await api("/api/recordings");
-    $("recmeta").textContent = d.exists ? d.runs.length + " recent" : "no recordings folder yet";
+    $("recmeta").textContent = d.exists ? d.runs.length + " recent" : "";
     $("openroot").disabled = !d.exists;
     const box = $("recs");
-    if (!d.runs.length) { box.className = "empty"; box.textContent = d.exists ? "No runs recorded yet." : "Runs appear here after a recorded run."; return; }
-    box.className = "";
-    const table = document.createElement("table");
-    for (const r of d.runs) {
-      const tr = table.insertRow();
-      const name = tr.insertCell(); name.className = "name"; name.textContent = r.name;
-      const when = tr.insertCell(); when.className = "dim"; when.textContent = r.modified;
-      const size = tr.insertCell(); size.className = "dim"; size.textContent = r.files.length + " files, " + r.size_mb + " MB";
-      const act = tr.insertCell(); const b = document.createElement("button"); b.className = "small"; b.textContent = "Open Folder";
-      b.onclick = () => api("/api/open", {name: r.name}).catch(e => alert(e.message)); act.appendChild(b);
+    if (!d.runs.length) {
+      box.className = "empty";
+      box.textContent = d.exists ? "No runs recorded yet." : "Recorded runs will appear here.";
+      return;
     }
-    box.replaceChildren(table);
-  } catch (e) { $("recs").textContent = "Could not list recordings: " + e.message; }
+    box.className = "recs";
+    box.replaceChildren(...d.runs.map(r => {
+      const row = document.createElement("div"); row.className = "rec";
+      const left = document.createElement("div");
+      const name = document.createElement("div"); name.className = "name"; name.textContent = r.name;
+      const info = document.createElement("div"); info.className = "info";
+      for (const [text, kind] of runTags(r.name)) {
+        const t = document.createElement("span"); t.className = "tag " + kind; t.textContent = text; info.appendChild(t);
+      }
+      const meta = document.createElement("span");
+      meta.textContent = r.modified + " \u00b7 " + r.files.length + " files \u00b7 " + r.size_mb + " MB";
+      info.appendChild(meta);
+      left.append(name, info);
+      const b = document.createElement("button"); b.className = "ghost"; b.innerHTML = FOLDER + "Open Folder";
+      b.onclick = () => api("/api/open", {name: r.name}).catch(e => alert(e.message));
+      row.append(left, b);
+      return row;
+    }));
+  } catch (e) { $("recs").className = "empty"; $("recs").textContent = "Could not list recordings: " + e.message; }
 }
 
 async function loadVideos() {
   try {
     const d = await api("/api/videos");
     for (const v of d.videos) { const o = document.createElement("option"); o.value = o.textContent = v; $("videopick").appendChild(o); }
-    if (!$("video").value && d.videos.length) $("video").value = d.videos[0];
+    if (!$("video").value && d.videos.length) { $("video").value = d.videos[0]; $("videopick").value = d.videos[0]; }
   } catch (e) {}
 }
 
@@ -750,10 +946,11 @@ $("videopick").onchange = () => { if ($("videopick").value) { $("video").value =
 document.querySelectorAll("input, select").forEach(el => { el.addEventListener("input", preview); el.addEventListener("change", preview); });
 $("start").onclick = start;
 $("stop").onclick = emergencyStop;
-$("clear").onclick = () => $("console").replaceChildren();
+$("clear").onclick = () => { $("console").replaceChildren(); render(); };
 $("openroot").onclick = () => api("/api/open", {name: ""}).catch(e => alert(e.message));
 document.addEventListener("keydown", e => { if (e.key === "Escape") emergencyStop(); });
 setMode("live"); loadVideos().then(preview); loadRecordings(); poll();
+setInterval(render, 1000);
 setInterval(loadRecordings, 15000);
 </script>
 </body>
