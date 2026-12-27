@@ -577,6 +577,21 @@ def test_a_line_the_best_path_would_cross_is_a_stop_and_a_three_point_turn_not_a
     assert planned(ctl, 30, over_m=-0.02, now_m=0.004).min() > 0.0
 
 
+def test_a_body_already_a_little_over_is_no_crossing_unless_the_path_makes_it_much_worse():
+    """Run 2026-12-27 16:36 (pink mat, 24.8 s): the real line, 3 cm beside the remembered one, was taken for
+    another; blind, the body counted as 1.1 cm over the lane and the best path 1-3 mm more.  That turned in
+    three points needlessly.  The chicane saves of the same run planned 4-4.5 cm worse than the body was."""
+    def blind(**plan):
+        ctl = AutonomousController()
+        ctl._cross_m = lambda: ctl.cfg.cross_blind_m                          # no dashes in view
+        return planned(ctl, 30, **plan)
+    assert blind(over_m=-0.014, now_m=-0.011).min() > 0.0                    # 3 mm worse: drives on
+    assert blind(over_m=-0.011 - 0.045, now_m=-0.011).min() < 0.0            # 4.5 cm worse: stop and back up
+    assert blind(over_m=-0.033, now_m=0.007).min() < 0.0                     # inside now, path 4 cm over (Ep 10)
+    seen = planned(AutonomousController(), 30, over_m=-0.020, now_m=0.025)   # chicane save (Ep 2), dashes in view
+    assert seen.min() < 0.0
+
+
 def test_blind_a_smaller_crossing_already_stops():
     """Run 12:39 again: blind at full lock the plan was only 0.4-0.9 cm over the lane while the car (ahead
     of its map) was 3 s from the line; with the dashes in view such a plan is 4 cm inside (simulated hairpin)."""

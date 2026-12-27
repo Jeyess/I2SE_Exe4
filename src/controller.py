@@ -194,7 +194,7 @@ class AutonomousController:
         # across it at the lock: run 2026-12-23 12:39), or onto the mat's edge
         # (only where a three-point turn follows: a stop for good, or in front of a line, is worse)
         hard = plan is not None and self._at_lock(plan.steer * 50.0)
-        over = hard and plan.over_m < min(-self._cross_m(), plan.now_m - 0.002)
+        over = hard and plan.over_m < min(-self._cross_m(), plan.now_m - c.cross_worse_m)
         self.over_line = self.over_line + 1 if over else 0    # two frames: one is lane-model noise
         crossing = over and self.over_line >= 2 and (was_stopped or self._may_recover(True))
         blocked = plan is not None and (plan.blocked or crossing) and not was_stopped and hard

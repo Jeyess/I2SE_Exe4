@@ -389,6 +389,11 @@ class ControllerConfig:
                                          # (0.3 cm spent turns in a simulated hairpin 4 cm inside the line)
     cross_blind_m: float = 0.003         # the same without dashes in view: the map may lag the car (run 12:39
                                          # planned 0.4-0.9 cm over, blind, and was over the line 3 s later)
+    cross_worse_m: float = 0.005         # ... and only if that is this much further over than the body is now:
+                                         # run 2026-12-27 16:36 (pink, 24.8 s) took the real line, 3 cm off the
+                                         # remembered one, for another; blind and "1.1 cm over" it, a path 1-3 mm
+                                         # worse turned in three points needlessly (with 2 mm).  Real saves
+                                         # (chicane) plan 4-4.5 cm worse than the body is.
     recover_wheel: float = 25.0          # turning: wheel at least this far from centre (<=25 % / >=75 %); the right
                                           # side has planner steps at 79.9 % and 89.9 % (run 2026-12-22 14:47)
     recover_tries: int = 3               # three-point turns per corner, then a real stop
