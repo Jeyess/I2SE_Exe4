@@ -87,6 +87,7 @@ class AutonomousController:
         self.blind_time = 0.0        # time spent in the present blind turn
         self.blind_m = 0.0           # distance driven in it (white mat)
         self.exit_cap = 100.0        # rises smoothly once the line ahead is clear and straight
+        self.straight_time = 0.0     # time the line has been straight near and far (straightaway boost)
         self.seen_time = 0.0         # time the dashes have been in view without a gap
         self.gave_up = False         # stopped; only seeing the dashes again releases it
         self.lock_time = 0.0         # time the wheels have been near full lock
@@ -218,14 +219,24 @@ class AutonomousController:
             return self._start_recovery(int(math.copysign(1, side)), dt)
         if self.gave_up or plan is None:
             self.push = 0.0
+            self.straight_time = 0.0
             return self.wheel, 0.0
-        top = min(c.max_speed, c.speed_cap)
-        low = min(c.mat_corner_speed, top)
+        straight = (seen and est.confidence >= c.boost_confidence and plan.ahead_m >= c.boost_clear_m
+                    and max(plan.look_demand, plan.demand, abs(plan.steer)) <= c.boost_bend
+                    and abs(plan.angle) <= c.boost_angle)
+        self.straight_time = self.straight_time + dt if straight else 0.0
+        boost = c.straight_boost and self.straight_time >= c.boost_after_s
+        top = min(max(c.max_speed, c.boost_speed) if boost else c.max_speed, c.speed_cap)
+        low = min(c.mat_corner_speed, c.max_speed, c.speed_cap)
         entry = min(c.mat_entry_speed, low)
         need = max(plan.demand, abs(plan.steer))
         need = clamp((need - c.slow_steer_start) / max(c.slow_steer_full - c.slow_steer_start, 1e-6), 0.0, 1.0)
-        # the same throttle gives very different speeds: ease off when the car runs faster than planned
-        need = max(need, clamp((p.map.v - c.top_mps) / c.top_band_mps, 0.0, 1.0))
+        # the same throttle gives very different speeds: ease off when the car runs faster than planned;
+        # with lookahead_brake a corner coming up in the far dashes lowers that limit (off by default)
+        look = clamp((plan.look_demand - c.look_bend_start) / max(c.look_bend_full - c.look_bend_start, 1e-6),
+                     0.0, 1.0) if c.lookahead_brake else 0.0
+        limit = c.top_mps - (c.top_mps - c.look_mps) * look
+        need = max(need, clamp((p.map.v - limit) / c.top_band_mps, 0.0, 1.0))
         speed = top - (top - entry) * need
         # short chute: no top speed before a straight, lined-up piece of line is in view; then
         # back up smoothly
