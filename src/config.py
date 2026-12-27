@@ -55,8 +55,11 @@ class DarkLineConfig:
     max_forward_m: float = 1.0
     dash_min_length_m: float = 0.012
     dash_max_length_m: float = 0.085      # real dashes ~0.035 m; longer = border line
-    dash_max_real_m: float = 0.07         # true metres (lens below): the simple model above stretches
-                                          # dashes beside the car, so a pink-mat corner dash (5-6 cm) still passes
+    dash_max_real_m: float = 0.09         # true metres (lens below): the simple model above stretches
+                                          # dashes beside the car, so a pink-mat corner dash (5-6 cm) still passes;
+                                          # the narrow white mat's dashes are 7-9 cm (run 2026-12-23 17:48 dropped
+                                          # them at 7 cm and drove half the run blind; 9 cm: 80 % seen, 10 cm: 81 %,
+                                          # but more lost laps in the understeering simulation), border scraps >= 11.6 cm
     dash_max_thickness_m: float = 0.045
     dash_min_aspect: float = 1.0          # hand-drawn dashes are nearly square
     dash_min_fill: float = 0.45
@@ -89,8 +92,11 @@ class DarkLineConfig:
                                                    (0.91, 0.78), (0.97, 0.72), (1.0, 0.66))
     shade_saturation: float = 100.0       # ... and bluish pixels (blue >= green) may be this much more coloured
                                           # per unit of shading (1 - gain): S limit 104 at the right edge
-    white_max_pink: float = 0.08          # ... only on the white mat: less pink in view than this (white runs <= 0.03,
-                                          # pink runs >= 0.15, also looking over the floor)
+    white_max_pink: float = 0.08          # ... only on the white mat: less pink than this right in front of the car
+    pink_patch: Tuple[float, float, float] = (0.67, 0.25, 0.75)   # ... there: from this share of the ROI's height
+                                          # down, between these shares of its width.  A pink mat beside the white one
+                                          # filled 36 % of the whole ROI (run 2026-12-23 17:48) but <= 3 % of this
+                                          # patch; pink runs >= 22 % of it while on the mat
     pink_min_chroma: float = 0.20         # pink mat: red strongest, blue above green, (R - G) / R at least this
     pink_rel_v: float = 0.65              # pink mat: this share of its brightness is enough (no floor is pink); the
                                           # car's corner of the picture is dim and purple (run 2026-12-22 14:47)
@@ -315,6 +321,8 @@ class ControllerConfig:
     brake_edge_m: float = 0.05           # near full lock, rolling faster than fast_mps with the end of the mat this
                                          # close: stop (white mat 2026-12-22 20:58: tyres loose after a 75 % push,
                                          # 50 % at full lock still rolled at 15-22 cm/s and went over the edge)
+    brake_over_m: float = 0.005          # ... or with the best path (as wide as the car slides) this far over the lane
+                                         # (-0.005, i.e. 5 mm inside, did worse in simulated laps with the slide)
     # Out of a corner: transition_speed until the line is known, nearly straight and lined up ahead
     transition_speed: float = 68.0       # throttle byte 0x93 (73 % left the lane in 3 of 24 simulated laps)
     exit_clear_m: float = 0.22           # dashes known at least this far ahead
@@ -351,9 +359,20 @@ class ControllerConfig:
     # are at a lock becomes pause, back up at the opposite lock, pause, forward at the turning lock
     # until the dashes are back.  Corners the car can drive never get here, so they cost nothing.
     reverse_recovery: bool = True        # off: such a stop stays a stop
+    cross_m: float = 0.012               # the best path takes the body this far beyond the lane (planner's
+                                         # map: half a lane from the dashes, or a border line) before a stop
+                                         # could hold the car: stop, and turn in three points if turning hard
+                                         # (0.3 cm spent turns in a simulated hairpin 4 cm inside the line)
+    cross_blind_m: float = 0.003         # the same without dashes in view: the map may lag the car (run 12:39
+                                         # planned 0.4-0.9 cm over, blind, and was over the line 3 s later)
     recover_wheel: float = 25.0          # turning: wheel at least this far from centre (<=25 % / >=75 %); the right
                                           # side has planner steps at 79.9 % and 89.9 % (run 2026-12-22 14:47)
     recover_tries: int = 3               # three-point turns per corner, then a real stop
+    recover_look_m: float = 0.15         # the turn goes to the side the line lies on this far along it from the
+                                         # car: the wheel of one frame may follow far dashes of another piece of
+                                         # line (run 2026-12-23 17:40 turned three times the wrong way)
+    recover_side_m: float = 0.02         # ... when it lies at least this far to that side (17:40: 4-12 cm); else
+                                         # the wheel's side, as before
     recover_reset_m: float = 0.15        # tries count again from 0 after this much normal driving
     recover_pause_s: float = 0.2         # standing still before and after backing up; the wheels jump to the
                                          # other lock at its start (0.3 s with a 0.22 s ramp left the servo ~0.08 s)
@@ -365,7 +384,11 @@ class ControllerConfig:
     reverse_m: float = 0.055             # back up this far (~23 degrees at right lock), less if a mat edge is behind ...
     reverse_min_m: float = 0.02          # ... not at all if less room than this
     reverse_max_s: float = 2.5           # ... and never longer than this (0.055 m at 0.023 m/s: 2.4 s)
-    reverse_gap_m: float = 0.03          # body keeps this far from a remembered mat edge while backing
+    reverse_gap_m: float = 0.03          # body keeps this far from a remembered mat edge while backing (and
+                                         # planner.wall_gap_m from a border line)
+    reverse_border_gap_m: float = -1.0   # ... and this far off a remembered border line, if that leaves room at all
+                                         # (< 0: off; 0.003 cut the back-ups in a simulated hairpin short on
+                                         # noisy border points: 12 of 16 laps instead of 15)
     recover_speed: float = 55.0          # forward at the turning lock afterwards
     recover_forward_m: float = 0.20      # ... at most this far (or blind_max_s) before the dashes are back
 
@@ -384,6 +407,12 @@ class VehicleConfig:
     buffer_m: float = 0.030              # wanted distance between the body and a border line
     left_lock_curvature: float = 5.9     # 1/m at wheel 0 % (0x30): 15-17 cm radius, overhead video 2026-12-22
     right_lock_curvature: float = 7.4    # 1/m at wheel 100 %
+    # share of that curvature the car really turns at a speed (m/s): it slides wide when fast.  Measured
+    # from the dashes (yaw rate / speed) in runs 2026-12-23 12:24-14:29: the left lock keeps ~0.95 below
+    # 6 cm/s and ~0.75 from 12 cm/s on (pink and white); the right one ~0.95 up to 14 cm/s, and slid wide
+    # at ~20 cm/s (run 14:29, wheels off the mat).  Between the points: linear.
+    left_grip: tuple = ((0.05, 1.0), (0.12, 0.75))
+    right_grip: tuple = ((0.10, 1.0), (0.20, 0.75))
 
     def outline(self) -> np.ndarray:
         """(N, 2) points (forward, right) around the body, from the middle of the rear axle."""
@@ -395,12 +424,21 @@ class VehicleConfig:
         """Curvature (1/m, + = right) for steering -1 .. +1."""
         return np.where(np.asarray(steer) < 0.0, self.left_lock_curvature, self.right_lock_curvature) * steer
 
+    def grip(self, curvature, v: float):
+        """Share of ``curvature`` (sign: side) the car really turns at speed ``v``."""
+        left = np.interp(v, *zip(*self.left_grip))
+        right = np.interp(v, *zip(*self.right_grip))
+        return np.where(np.asarray(curvature) < 0.0, left, right)
+
 
 @dataclass
 class PlannerConfig:
     """Steering for the real car's size on the white mat (``src/planner.py``), in real metres."""
 
     half_lane_m: float = 0.065           # dashes to either border line (lane ~13 cm)
+    border_off_line_m: float = 0.025     # border points closer than this to the line are bits of thick dashes (the
+                                         # narrow white mat, run 2026-12-23 17:48: the body "touched" them and crawled),
+                                         # unless a border runs on from them (one across the lane)
     response_delay_s: float = 0.44       # command -> visible motion, measured 0.44-0.48 s
     segments_m: tuple = (0.09, 0.11, 0.14)   # a candidate path is one arc per segment
     steps: int = 4                       # points checked per segment
@@ -412,6 +450,16 @@ class PlannerConfig:
     edge_votes: int = 12                 # sightings that make a mat edge real (a single frame may err)
     stop_gap_m: float = 0.005            # best path still comes this close to the edge: stop
     stop_reach_m: float = 0.09           # ... within this distance
+    # The mat's edge is a wall: if the chosen path brings any part of the body closer than wall_gap_m
+    # to it on the way the car covers before a stop sent now holds it (the response delay, then
+    # wall_reach_m plus wall_coast_s of coasting at the speed it may have), the car stops.  Painted
+    # border points are too noisy near the car (1-4 cm in the simulator) for such a hard rule: as walls
+    # they stopped 20 of 24 simulated laps for good; see ControllerConfig.cross_m for them.
+    wall_gap_m: float = 0.005
+    wall_reach_m: float = 0.03
+    wall_coast_s: float = 0.35
+    safe_decel: float = 0.1              # m/s^2: unseen, the measured speed is taken to fade no faster
+    max_lag_m: float = 0.15              # unseen, the car may be at most this much further on than the map says
     angle_weight: float = 0.05           # end of the path parallel to the line
     change_weight: float = 0.02          # calm steering
     softness: float = 0.01               # blends nearly equal paths (no jumps between candidates)

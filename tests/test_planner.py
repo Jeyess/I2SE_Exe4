@@ -323,8 +323,8 @@ def test_without_dashes_a_border_line_shows_the_lane():
     p = PathPlanner(PlannerConfig(), CAR)
     line = row(0.0, 0.4, 0.0)
     border = row(0.0, 0.4, 0.065 + 0.04, 0.005)                               # border 4 cm further right than expected
-    off, _, _ = p._grids(line, border, blind=False)
-    off_blind, _, _ = p._grids(line, border, blind=True)
+    off, *_ = p._grids(line, border, blind=False)
+    off_blind, *_ = p._grids(line, border, blind=True)
     at = np.array([0.2]), np.array([0.04])                                    # 4 cm right of the old line
     assert p._look_up(off_blind, *at)[0] < 0.005 < p._look_up(off, *at)[0]
 
@@ -383,7 +383,8 @@ def phases(log):
 
 def test_three_point_turn_when_a_blind_turn_at_full_lock_ends():
     """Run 2026-12-22 13:42: in the pink mat's hairpin the dashes stayed out of view at full left lock
-    and the car stopped.  Now: stand, back up at the other lock, stand, forward at the turning lock."""
+    and the car stopped.  Now: stand, back up at the other lock, stand, forward at the turning lock.
+    (The picture stands still, so the lane rule would end each forward phase at once: off here.)"""
     _, ctl = settle(estimate(corner(0.07, -1)))
     log = blind_until_stop(ctl, 900)
     c = ctl.cfg
@@ -488,7 +489,8 @@ def test_no_room_either_way_keeps_the_wheels_at_the_lock():
 
 
 def forward_after_backing(white, shares):
-    """(wheel, speed) of the forward phase of a three-point turn (blind, left corner) seeing ``shares``."""
+    """(wheel, speed) of the forward phase of a three-point turn (blind, left corner) seeing ``shares``
+    (lane rule off: on the standing picture it would end the forward phase at once)."""
     _, ctl = settle(estimate(corner(0.07, -1)))
     ctl.white_mat = white
     log = blind_until_stop(ctl, 900)
@@ -550,3 +552,202 @@ def test_three_point_turn_also_from_the_right_sides_planner_steps():
         ctl.wheel = wheel
         assert ctl._may_recover() == turn, wheel
     assert ControllerConfig().recover_wheel == 25.0
+
+
+# ------------------------------------------- lines and the mat's edge are never crossed (run 12:39)
+def test_a_line_the_best_path_would_cross_is_a_stop_and_a_three_point_turn_not_a_crawl():
+    """New pink mat, run 2026-12-23 12:39 at 13.7-16.8 s: at full left lock the best path took the body
+    1.6-1.9 cm over the lane for 3 s, and the car crawled on at 68 % (the border warning only caps the
+    throttle) until it was across the lane and over the inner line.  Now: stand and turn in three points."""
+    log = np.array([v for v in planned(AutonomousController(), 30, over_m=-0.02, now_m=0.004)])
+    assert log[0] > 0.0 and log[1] == 0.0 and log.min() < 0.0                 # stops on the 2nd frame, backs up
+    ctl = AutonomousController()
+    log = np.concatenate([planned(ctl, 1, over_m=-0.02, now_m=0.004), planned(ctl, 29, over_m=0.01, now_m=0.004)])
+    assert log.min() > 0.0                                                    # one frame alone is noise
+    out = planned(AutonomousController(), 30, over_m=-0.006, now_m=0.012)
+    assert out.min() > 0.0                                                    # dashes in view: a little is allowed
+    out = planned(AutonomousController(), 30, over_m=0.01, now_m=0.012)
+    assert out.min() > 0.0                                                    # clear: drives on
+    out = planned(AutonomousController(), 30, over_m=-0.02, now_m=-0.019)
+    assert out.min() > 0.0                                                    # already over, getting out: drives on
+    out = planned(AutonomousController(), 30, steer=0.0, demand=0.0, over_m=-0.02, now_m=0.004)
+    assert out.min() > 0.0                                                    # no turn would follow: no stop for good
+    ctl = AutonomousController()
+    ctl.recover_count = ctl.cfg.recover_tries                                 # (tries used up)
+    assert planned(ctl, 30, over_m=-0.02, now_m=0.004).min() > 0.0
+
+
+def test_blind_a_smaller_crossing_already_stops():
+    """Run 12:39 again: blind at full lock the plan was only 0.4-0.9 cm over the lane while the car (ahead
+    of its map) was 3 s from the line; with the dashes in view such a plan is 4 cm inside (simulated hairpin)."""
+    ctl = AutonomousController()
+    ctl.planner.map.seen = False
+    assert ctl._cross_m() == ctl.cfg.cross_blind_m < ctl.cfg.cross_m
+    ctl.planner.map.seen = True
+    assert ctl._cross_m() == ctl.cfg.cross_m
+
+
+def test_a_three_point_turn_goes_to_the_side_the_line_lies_on():
+    """Run 2026-12-23 17:40 at 27.0 s: in a right-hand corner the far dashes of another piece of line swung
+    the wheel left for three frames just as the turn started; it backed up for a left turn three times,
+    into the corner.  The line 15 cm on from the car lay 5-12 cm to the right all along."""
+    def side(lateral, wheel):
+        ctl = AutonomousController()
+        est = estimate(row(0.05, 0.3, lateral))
+        ctl.update(est, DT)
+        ctl.planner.plan = lambda: Plan(steer=-1.0, clearance_m=0.03, edge_m=1.0, demand=1.0,
+                                        over_m=-0.02, now_m=0.004)
+        for _ in range(3):
+            ctl.wheel = wheel
+            ctl.update(est, DT)
+        return ctl.recover["side"]
+    assert side(0.07, 5.0) == 1                                               # line to the right: right
+    assert side(-0.07, 95.0) == -1
+    assert side(0.0, 5.0) == -1                                               # straight ahead: as the wheel
+
+
+def test_a_stop_with_the_line_off_to_one_side_turns_in_three_points_whatever_the_wheel():
+    """Run 2026-12-23 19:08: the car overshot a right hairpin, lost the dashes facing the mat's edge and gave
+    up blind with the wheel at 60 %, short of a lock: it stood for good although the remembered line lay
+    9-10 cm to the right.  Now it turns towards the line; a line straight ahead is still a stop."""
+    def after_blind(lateral, wheel=60.0):
+        ctl = AutonomousController()
+        ctl.update(estimate(row(0.05, 0.3, lateral)), DT)
+        ctl.planner.plan = lambda: Plan(steer=(wheel - 50.0) / 50.0, clearance_m=0.03, edge_m=1.0, demand=0.2)
+        for _ in range(100):
+            ctl.wheel = wheel
+            ctl.planner.map.v = 0.04
+            wheel, speed = ctl.update(estimate(np.zeros((0, 2))), DT)
+            if ctl.recover is not None or (ctl.gave_up and speed == 0.0 and _ > 60):
+                break
+        return ctl.recover
+    turn = after_blind(0.09)
+    assert turn is not None and turn["side"] == 1
+    assert after_blind(-0.09)["side"] == -1
+    assert after_blind(0.0, 50.0) is None
+
+
+def test_dashes_further_on_along_the_known_line_continue_it():
+    """Run 2026-12-23 17:48: 14 cm of dashes went unseen; the next ones were taken for another line and
+    the car drove half the run blind.  Two dashes on the line's own continuation continue it; a line
+    that only crosses it there does not."""
+    def after(seen):
+        m = LocalMap(PlannerConfig(), CAR)
+        m.update(row(0.05, 0.16, 0.0), np.zeros((0, 2)), 0.0, DT)
+        m.update(seen, np.zeros((0, 2)), 0.0, DT)
+        return m.seen
+    assert after(row(0.33, 0.48, 0.0))                                        # straight on, 17 cm further
+    assert not after(np.array([[0.33, 0.0], [0.33, 0.05], [0.33, 0.10]]))   # across it
+    assert not after(row(0.33, 0.48, 0.05))                                   # beside it
+
+
+def test_bits_of_a_thick_dash_are_no_border_but_a_line_across_the_lane_is():
+    """Run 2026-12-23 17:48: scraps of the narrow white mat's thick dashes came out as border points on the
+    line; the body "touched" them and the car crawled at 50 % on straights."""
+    dashes = row(0.05, 0.4, 0.0)
+    lane = np.vstack([row(-0.05, 0.4, 0.075, 0.01), row(-0.05, 0.4, -0.075, 0.01)])      # a wide lane
+    scraps = np.vstack([row(0.06, 0.4, 0.018), row(0.08, 0.4, -0.018)])        # beside the body's sides
+    (_, speed), ctl = settle(estimate(dashes, np.vstack([lane, scraps])))
+    assert speed == ctl.cfg.max_speed
+    (_, across), _ = settle(estimate(dashes, np.vstack([lane, scraps, wall(0.12)])))
+    assert across <= ctl.cfg.mat_corner_speed
+
+
+def test_a_wheel_a_hair_short_of_the_hard_turn_step_still_counts():
+    """The smoothed wheel settled at 74.9996 for the planner's 75 % step; a stop there stood for good
+    (simulated hairpin) instead of turning in three points."""
+    ctl = AutonomousController()
+    ctl.wheel = 74.9996
+    assert ctl._may_recover()
+
+
+def test_a_blind_car_may_be_further_on_than_the_map_says():
+    """Run 12:39: the map took a blind full-lock crawl at the last measured 2 cm/s while 68 % rolled it at
+    ~10 cm/s (bench: 7) across the lane.  The stop check looks the difference further ahead."""
+    cfg = PlannerConfig()
+    m = LocalMap(cfg, CAR)
+    m.update(row(0.05, 0.36, 0.0), np.zeros((0, 2)), 0.0, DT)
+    m.v = m.v_safe = 0.02
+    for _ in range(25):                                                        # 1 s blind at full lock, 68 %
+        m.update(np.zeros((0, 2)), np.zeros((0, 2)), 5.9, DT, throttle=68.0)
+    x, y = zip(*cfg.lock_speeds)
+    assert m.v == pytest.approx(0.02) and m.lag == pytest.approx(float(np.interp(68.0, x, y)) - 0.02, abs=0.005)
+    for _ in range(100):
+        m.update(np.zeros((0, 2)), np.zeros((0, 2)), 5.9, DT, throttle=68.0)
+    assert m.lag == pytest.approx(cfg.max_lag_m)
+    m.update(row(0.05, 0.36, 0.0), np.zeros((0, 2)), 0.0, DT)
+    assert m.seen and m.lag == 0.0
+
+
+def test_a_fast_car_that_loses_the_dashes_still_counts_as_fast_for_stopping():
+    """Run 12:39 at 36.0-37.2 s: measured at 18-27 cm/s into the bottom-right corner, then blind; the map
+    took the bench's 7 cm/s at once and the stop for the end of the mat came 0.5 s late (front wheels
+    over it).  For stopping, the speed fades at safe_decel only."""
+    cfg = PlannerConfig()
+    p = PathPlanner(cfg, CAR)
+    p.map.update(row(0.05, 0.36, 0.0), np.zeros((0, 2)), 0.0, DT)
+    p.map.v = p.map.v_safe = 0.25
+    slow = p._stop_reach()
+    for _ in range(5):                                                         # 0.2 s blind at full lock
+        p.map.update(np.zeros((0, 2)), np.zeros((0, 2)), 5.9, DT, throttle=68.0)
+    assert p.map.v < 0.08 and 0.25 - 0.2 * cfg.safe_decel - 0.005 < p.map.v_safe < 0.25
+    assert p._stop_reach() > slow - 0.02 > cfg.wall_reach_m + p.map.v * cfg.wall_coast_s
+
+
+def test_the_end_of_the_mat_stops_the_car_as_far_ahead_as_it_may_still_roll():
+    """The same edge, 15 cm ahead: no stop for a crawling car, a stop for one that may still roll fast."""
+    dashes = row(0.05, 0.4, 0.0)
+    est = estimate(dashes, edges=wall(0.15 + CAR.length_m - CAR.rear_overhang_m - CAR.axle_to_camera_m))
+    _, ctl = settle(est)
+    assert ctl.update(est, DT)[1] > 0.0
+    ctl.planner.map.v_safe = 0.30
+    ctl.planner.map.update = lambda *a, **k: None                              # (keep that speed)
+    assert ctl.update(est, DT)[1] == 0.0
+
+
+def test_backing_up_keeps_off_border_lines_unless_that_leaves_no_way_back():
+    p = PathPlanner(PlannerConfig(), CAR)
+    p.map.borders = wall(-0.08)
+    assert p.room(7.4, 0.07, backwards=True, gap=0.03) == 0.07                 # (border lines ignored)
+    assert 0.0 < p.room(7.4, 0.07, backwards=True, gap=0.03, border_gap=0.003) < 0.07
+    # a line right behind the bumper: the turn still backs up (over it) rather than stand for good
+    _, ctl = settle(estimate(corner(0.07, -1)))
+    log = blind_until_stop(ctl, 400)
+    stop = np.flatnonzero(np.diff(np.sign(log[:, 1])) < 0)[0] + 1
+    _, ctl = settle(estimate(corner(0.07, -1)), reverse_border_gap_m=0.003)     # (off by default)
+    blind_until_stop(ctl, stop)
+    m = ctl.planner.map
+    m.borders = m._to_map(wall(-0.03) - CAR_LENS)
+    m._ages["borders"] = np.tile([m._time, m._driven], (len(m.borders), 1))
+    assert blind_until_stop(ctl, 40)[:, 1].min() < 0.0
+
+
+def test_a_fast_car_turns_less_than_its_wheels_say():
+    """Runs 2026-12-23 12:24-14:29, measured from the dashes: at full left lock the car turns ~0.75 of the
+    curvature from 12 cm/s on, the right lock holds up to ~14 cm/s; run 14:29 slid wide off the mat at
+    ~20 cm/s.  The planner's paths, the delay and the blind dead reckoning all take that into account."""
+    assert CAR.grip(-5.9, 0.03) == pytest.approx(1.0) and CAR.grip(-5.9, 0.2) == pytest.approx(0.75)
+    assert CAR.grip(7.4, 0.12) > 0.9 > CAR.grip(7.4, 0.2)
+    p = PathPlanner(PlannerConfig(), CAR)
+    p.map.v = p.map.v_safe = 0.03
+    *_, slow = p._paths((0.0, 0.0, 0.0))
+    p.map.v = p.map.v_safe = 0.2
+    *_, fast = p._paths((0.0, 0.0, 0.0))
+    lock = np.all(p.fan == -CAR.left_lock_curvature, 1)
+    assert fast[lock][0, -1] == pytest.approx(0.75 * slow[lock][0, -1])        # heading: a wider arc
+    m = LocalMap(PlannerConfig(), CAR)
+    m.update(row(0.05, 0.36, 0.0), np.zeros((0, 2)), 0.0, DT)
+    m.update(np.zeros((0, 2)), np.zeros((0, 2)), -5.9, DT)                    # (lost: dead reckoning from now on)
+    m.v, yaw = 0.06, m.yaw
+    m.update(np.zeros((0, 2)), np.zeros((0, 2)), -5.9, DT)
+    assert m.yaw - yaw == pytest.approx(-0.06 * DT * 5.9 * float(CAR.grip(-5.9, 0.06)))
+
+
+def test_too_fast_at_the_lock_for_the_lane_lets_the_car_slow_down_first():
+    """Run 14:29 at 2.6-3.2 s and 34.7-35.0 s: 68 % at full lock rolled ~20 cm/s on the new pink mat and
+    slid over the outer line and off the mat.  Faster than fast_mps at the lock with even the best path
+    (as wide as the car slides) over the lane: throttle off; slow, or with room, it drives on."""
+    assert planned(AutonomousController(), 3, v=0.2, clearance_m=-0.01)[-1] == 0.0
+    assert planned(AutonomousController(), 3, v=0.2, clearance_m=0.01)[-1] > 0.0
+    assert planned(AutonomousController(), 3, v=0.05, clearance_m=-0.01)[-1] > 0.0
+    assert planned(AutonomousController(), 3, v=0.2, clearance_m=-0.01, steer=0.0)[-1] > 0.0   # straight on

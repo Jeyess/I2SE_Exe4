@@ -32,7 +32,7 @@ from src.config import CarConfig, Config, load_config  # noqa: E402
 from src.controller import (STOP_SPEED, STOP_WHEEL, AutonomousController,  # noqa: E402
                             RealCarInterface, SimCarInterface)
 from src.overlay import render_overlay  # noqa: E402
-from src.recorder import RaceRecorder  # noqa: E402
+from src.recorder import RaceRecorder, run_tag, safe_label  # noqa: E402
 from src.vision import LaneDetector  # noqa: E402
 
 KILL_KEYS = (27, ord("q"), ord(" "))
@@ -99,7 +99,7 @@ def run_sim(args, cfg: Config) -> int:
     car.connect()
     try:
         if args.record:
-            recorder = RaceRecorder(car.fps, (cfg.camera.width, cfg.camera.height), tag=f"sim_{args.track}",
+            recorder = RaceRecorder(car.fps, (cfg.camera.width, cfg.camera.height), tag=run_tag(f"sim_{safe_label(args.track)}", args.tag),
                                     cfg=cfg.recorder)
         n_frames = int(round(duration * car.fps))
         for i in range(n_frames):
@@ -177,7 +177,7 @@ def run_video(args, cfg: Config) -> int:
     dt = 1.0 / fps
     cfg.controller.full_lock_curvature = cfg.car.full_lock_curvature      # real footage
     pipe = Pipeline(cfg)
-    recorder = RaceRecorder(fps, (w, h), tag="video", cfg=cfg.recorder) if args.record else None
+    recorder = RaceRecorder(fps, (w, h), tag=run_tag("video", args.tag), cfg=cfg.recorder) if args.record else None
     limit = args.max_frames or (int(args.duration * fps) if args.duration else 0)
     t_start = time.perf_counter()
     n = 0
@@ -272,7 +272,8 @@ def run_live(args, cfg: Config) -> int:
             no_frame_since = None
             if recorder is None and args.record:
                 h, w = frame.shape[:2]
-                recorder = RaceRecorder(car.fps, (w, h), tag="live_dryrun" if args.dry_run else "live",
+                recorder = RaceRecorder(car.fps, (w, h), tag=run_tag("live_dryrun" if args.dry_run else "live", args.tag,
+                                                    min(cfg.car.throttle_cap, cfg.car.throttle_max)),
                                         cfg=cfg.recorder)
                 rec_start = now
             dt = min(max(now - last, 1e-3), 0.2)
@@ -341,6 +342,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-throttle", type=throttle_byte, default=None, metavar="BYTE",
                     help="live mode: highest throttle byte ever sent, e.g. 0x8E (gentle); it only lowers the speed, "
                          "the normal top speed is ControllerConfig.max_speed")
+    ap.add_argument("--tag", default=None, metavar="LABEL",
+                    help="--record: added to the folder name, e.g. --tag pink-v2 -> "
+                         "recordings/2026-12-23_12-39_live_pink-v2_0x96")
     ap.add_argument("--config", default=None, help="optional JSON file overriding src/config.py values")
     ap.add_argument("--max-frames", type=int, default=0, help="stop after N frames (quick tests)")
     ap.add_argument("--scale", type=float, default=1.5, help="sim window scale factor")

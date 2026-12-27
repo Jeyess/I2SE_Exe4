@@ -7,6 +7,8 @@ import csv
 import functools
 import glob
 import json
+import os
+import re
 import time
 
 import cv2
@@ -168,6 +170,14 @@ def test_max_throttle_flag_limits_live_run(monkeypatch, tmp_path, road):
     assert max(throttle for _, throttle in sent) == 0x8A
     # the CSV holds the capped speed, not the one the controller would have liked
     assert max(float(r["speed"]) for r in rows) == pytest.approx(27.3, abs=0.05)
+
+
+def test_live_recording_folder_reads_date_time_mode_tag_and_cap(monkeypatch, tmp_path, road):
+    _, _, out_dir = run_live(monkeypatch, tmp_path, road, "--max-throttle", "0x96", "--tag", "pink v2/new!")
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}_live_pink-v2-new_0x96", os.path.basename(out_dir))
+    (tmp_path / "dry").mkdir()
+    _, _, out_dir = run_live(monkeypatch, tmp_path / "dry", road, "--dry-run")
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}_live_dryrun_0x9A", os.path.basename(out_dir))
 
 
 @pytest.mark.parametrize("argv", [

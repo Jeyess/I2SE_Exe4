@@ -137,6 +137,7 @@ class MeasuredCar:
 
     0.44 s from a command to its visible effect, real speeds (12-14 cm/s straight on at 64 %, only
     ~5 cm/s at full lock, where the tyres scrub) and separate steering limits (1/m) left and right.
+    Fast, it turns less than the wheels say (``VehicleConfig.left_grip`` / ``right_grip``, measured live).
     Full lock as measured on the pink mat (bench section 7, 2026-12-22: 64 % 4.5, 82 % 16.5, 86 % 22,
     91 % 24.5, 100 % 31 cm/s steady at a 15-16 cm radius, no loss of grip); 68-77 % is not measured
     and taken on the straight line between 64 and 82 %.  Straight on above 77 % is a guess."""
@@ -156,6 +157,7 @@ class MeasuredCar:
         sc.left_lock_share = math.atan(left * sc.wheelbase_m) / math.atan(right * sc.wheelbase_m)
         camera, cfg.camera = cfg.camera, cfg.vision.dark.lens
         self.sim, self.pace = FPVSimulator(track, cfg), pace
+        self.vehicle = cfg.vehicle       # fast, it turns less than the wheels say (VehicleConfig.left_grip)
         self.back_mps = back_mps         # backing speed: 0x6C..0x72 at full lock on the pink mat, 2026-12-22
         cfg.camera = camera
         self.sim.reset(start)
@@ -174,6 +176,8 @@ class MeasuredCar:
         real = (1 - lock) * np.interp(v, self.SPEEDS, self.STRAIGHT) + lock * np.interp(v, self.SPEEDS, self.FULL_LOCK)
         if v < 0.0:                      # backwards: as measured at full lock, whatever the throttle
             real = -self.back_mps
+        else:                            # it slides wide when fast, as measured from the dashes live
+            w = 50.0 + (w - 50.0) * float(self.vehicle.grip(w - 50.0, self.sim.state.v))
         self.sim.set_command(w, 100.0 * self.pace * real)
         self.sim.step(1 / 25)
 

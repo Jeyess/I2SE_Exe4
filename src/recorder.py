@@ -1,6 +1,7 @@
 """Synchronised race recorder.
 
-Every run writes into ``recordings/<YYYYmmdd_HHMMSS>_<tag>/``:
+Every run writes into ``recordings/<YYYY-mm-dd_HH-MM>_<tag>/``, e.g. ``2026-12-23_12-39_live_pink-v2_0x96``
+(see ``run_tag``):
 
     original.mp4   raw, unmodified FPV frames
     overlay.mp4    the same frames with lane line + Wheel/Speed HUD
@@ -19,6 +20,7 @@ import atexit
 import csv
 import os
 import queue
+import re
 import threading
 import time
 from datetime import datetime
@@ -30,6 +32,18 @@ import numpy as np
 from src.config import RecorderConfig
 
 CSV_HEADER = ["time", "frame", "wheel", "speed"]
+STAMP_FORMAT = "%Y-%m-%d_%H-%M"         # readable, and folders still sort by time
+
+
+def safe_label(text: Optional[str]) -> str:
+    """``text`` as a folder-name part: letters, digits, ``-`` and ``.`` only, at most 40 characters."""
+    return re.sub(r"[^A-Za-z0-9.-]+", "-", text or "").strip("-.")[:40].strip("-.")
+
+
+def run_tag(mode: str, label: Optional[str] = None, throttle: Optional[int] = None) -> str:
+    """Folder name after the time stamp: mode, optional label (``--tag``), live throttle cap as a byte."""
+    parts = [mode, safe_label(label), f"0x{throttle:02X}" if throttle is not None else ""]
+    return "_".join(p for p in parts if p)
 
 
 class _VideoWorker(threading.Thread):
@@ -70,7 +84,7 @@ class RaceRecorder:
         self.fps = float(fps) if fps and fps > 0 else 30.0
         self.size = (int(frame_size[0]), int(frame_size[1]))
         if out_dir is None:
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            stamp = datetime.now().strftime(STAMP_FORMAT)
             out_dir = os.path.join(self.cfg.root_dir, f"{stamp}_{tag}")
             n = 1
             while os.path.exists(out_dir):

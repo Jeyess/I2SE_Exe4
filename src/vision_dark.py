@@ -163,7 +163,10 @@ class DarkDashDetector(LaneDetector):
             return None
         plain, pink = self._mat_colour(blurred, s)
         half = v.shape[0] // 3                                 # reference: surface near the car
-        self._white = "white" in d.mat_colors and float(pink.mean()) < d.white_max_pink
+        top, left, right = d.pink_patch                       # (the ground right in front: no room behind it)
+        n, w = pink.shape
+        patch = pink[int(top * n):, int(left * w):int(right * w)]
+        self._white = "white" in d.mat_colors and float(patch.mean()) < d.white_max_pink
         if self._white:
             # white mat (hardly any pink in view): undo the lens shading, V as if the sides were as
             # bright as the middle, their blue tint no colour.  The pink mat has its own allowance

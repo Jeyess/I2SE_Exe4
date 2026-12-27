@@ -96,6 +96,7 @@ class AutonomousController:
         self.recover_ok_m = 0.0      # normal driving since the last one
         self.white_mat = False       # last mat seen was white (backs up faster than the pink one)
         self.low_share_time = 0.0    # time with less mat just ahead than edge_mat_share
+        self.over_line = 0           # frames in a row the best path crosses a line
 
     def bend_weight(self, est: LaneEstimate) -> float:
         """0 on straights and gentle curves .. 1 for a real corner ahead."""
@@ -188,14 +189,33 @@ class AutonomousController:
             out = self._turning_forward(plan, seen, share, dt)
             if out is not None:
                 return out
-        if plan is not None and plan.edge_m < p.c.stop_gap_m:   # full lock or not, it would drop off
+        # even the best path takes the body over a line before a stop could hold it (rather than crawl
+        # across it at the lock: run 2026-12-23 12:39), or onto the mat's edge
+        # (only where a three-point turn follows: a stop for good, or in front of a line, is worse)
+        hard = plan is not None and self._at_lock(plan.steer * 50.0)
+        over = hard and plan.over_m < min(-self._cross_m(), plan.now_m - 0.002)
+        self.over_line = self.over_line + 1 if over else 0    # two frames: one is lane-model noise
+        crossing = over and self.over_line >= 2 and (was_stopped or self._may_recover(True))
+        blocked = plan is not None and (plan.blocked or crossing) and not was_stopped and hard
+        if plan is not None and (plan.edge_m < p.c.stop_gap_m or plan.blocked or crossing):
             self.gave_up = True
         if seen and self.recover_count:
             self.recover_ok_m += p.map.v * dt
             if self.recover_ok_m > c.recover_reset_m:          # past that corner
                 self.recover_count = 0
-        if self.gave_up and not was_stopped and self._may_recover():
-            return self._start_recovery(int(math.copysign(1, self.wheel - 50.0)), dt)
+        # the line (seen, or remembered while blind) clearly off to one side: a stop there is worth a turn
+        # whatever the wheel (run 2026-12-23 19:08 overshot a hairpin, gave up blind facing the mat's edge
+        # with the wheel at 60 % and stood for good; the line lay 9-10 cm to the right)
+        aside = p.line_side(c.recover_look_m) if self.gave_up and not was_stopped else 0.0
+        aside = aside if abs(aside) >= c.recover_side_m else 0.0
+        if self.gave_up and not was_stopped and self._may_recover(blocked or aside != 0.0):
+            # towards the side the line ahead lies on: the wheel of the last frames may have followed far
+            # dashes of another piece of line (run 2026-12-23 17:40); without a line as the wheel stands,
+            # or walled in before the wheels reached the lock, where the plan steers
+            side = aside
+            if side == 0.0:
+                side = self.wheel - 50.0 if self._at_lock(self.wheel - 50.0) or not blocked else plan.steer
+            return self._start_recovery(int(math.copysign(1, side)), dt)
         if self.gave_up or plan is None:
             self.push = 0.0
             return self.wheel, 0.0
@@ -219,7 +239,11 @@ class AutonomousController:
         self.near_time = self.near_time + dt if plan.clearance_m < c.caution_clearance_m else 0.0
         near = self.near_time > (c.caution_after_s if v < c.brisk_mps else 0.0)
         lock = abs(plan.steer) >= c.push_steer
-        if seen and lock and v > c.fast_mps and plan.edge_m < c.brake_edge_m:   # loose towards the end of the mat
+        # loose towards the end of the mat, or so fast at the lock that even the best path (taken as wide
+        # as the car slides at that speed) leaves the lane: let it slow down first (run 14:29 slid off the
+        # mat twice at ~20 cm/s and 68 %).  Blind it may still be that fast.
+        fast = max(v, p.map.v_safe) > c.fast_mps
+        if lock and fast and (plan.edge_m < c.brake_edge_m or plan.clearance_m < -c.brake_over_m):
             self.push = 0.0
             return 50.0 + 50.0 * plan.steer, 0.0
         far = clamp((plan.edge_m - c.push_edge_min_m) / (c.push_edge_m - c.push_edge_min_m), 0.0, 1.0)
@@ -253,14 +277,26 @@ class AutonomousController:
         return 50.0 + 50.0 * plan.steer, speed + self.push * max(push_to - speed, 0.0)
 
     # ---------------------------------------------------------- three-point turn
-    def _may_recover(self) -> bool:
-        """Only a stop with the wheels at a lock (a corner too tight for the car) is worth a three-point turn."""
+    def _may_recover(self, walled: bool = False) -> bool:
+        """Only a stop with the wheels at a lock (a corner too tight for the car), or one in front of a
+        border line or the mat's edge (``walled``), is worth a three-point turn."""
         c = self.cfg
-        return c.reverse_recovery and self.recover_count < c.recover_tries and abs(self.wheel - 50.0) >= c.recover_wheel
+        return (c.reverse_recovery and self.recover_count < c.recover_tries
+                and (walled or self._at_lock(self.wheel - 50.0)))
+
+    def _cross_m(self) -> float:
+        """How far over the lane the best path may take the body: less while blind (the map may lag)."""
+        return self.cfg.cross_m if self.planner.map.seen else self.cfg.cross_blind_m
+
+    def _at_lock(self, off: float) -> bool:
+        """Wheel (or plan) this far from centre counts as turning hard (recover_wheel; 0.01 spare: the
+        smoothed wheel settles at 74.9996 for the planner's 75 % step, and a stop there stood for good)."""
+        return abs(off) >= self.cfg.recover_wheel - 0.01
 
     def _start_recovery(self, side: int, dt: float) -> Tuple[float, float]:
         self.recover_count += 1
         self.recover_ok_m = 0.0
+        self.over_line = 0
         self.recover = {"phase": "pause", "side": side, "t": 0.0, "dur": 0.0, "m": 0.0}
         self.gave_up, self.push = False, 0.0
         return self._backing_up(dt)
@@ -274,10 +310,16 @@ class AutonomousController:
         side = r["side"]
         if r["phase"] == "pause" and "back" not in r:      # chosen at once: the servo gets the whole pause
             back = -side
-            room = p.room(float(p.vehicle.curvature(back)), c.reverse_m, backwards=True, gap=c.reverse_gap_m)
-            if room < c.reverse_min_m:                       # the nose would swing over the edge: straight back
-                back = 0
-                room = p.room(0.0, c.reverse_m, backwards=True, gap=c.reverse_gap_m)
+            # the other lock, else straight (the nose would swing over the edge); clear of border lines if
+            # either leaves room, else of the mat's edge only (a turn over a line beats a stop for good)
+            for borders in (c.reverse_border_gap_m, None):
+                for back in (-side, 0):
+                    room = p.room(float(p.vehicle.curvature(back)), c.reverse_m, backwards=True,
+                                  gap=c.reverse_gap_m, border_gap=borders)
+                    if room >= c.reverse_min_m:
+                        break
+                if room >= c.reverse_min_m:
+                    break
             if room < c.reverse_min_m:                       # mat edge right behind: no turn possible; the
                 self.recover, self.gave_up = None, True      # wheels stay where they are (run 2026-12-23 10:53
                 return self.wheel, 0.0                       # stood with them swung straight to no use)
@@ -309,7 +351,8 @@ class AutonomousController:
             self.blind_time = self.blind_m = 0.0
             self.gave_up = False
             return None
-        if ((plan is not None and p.lock_edge(side) < p.c.stop_gap_m) or self.low_share_time >= c.share_hold_s - 1e-6
+        if ((plan is not None and (p.lock_edge(side) < p.c.stop_gap_m or not p.lock_free(side)))
+                or self.low_share_time >= c.share_hold_s - 1e-6
                 or r["m"] > c.recover_forward_m or r["t"] > c.blind_max_s):
             self.recover = None                              # mat edge again or still no dashes: once more, or stop
             if self._may_recover():
