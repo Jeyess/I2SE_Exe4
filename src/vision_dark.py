@@ -179,6 +179,7 @@ class DarkDashDetector(LaneDetector):
         if near.size < d.mat_min_share * v[half:].size:
             return np.zeros(v.shape, bool), np.zeros(v.shape, bool)
         ref = float(np.median(near[::7]))
+        self._v, self._ref = v, ref                            # (for _line_piece)
         mat = plain & (v >= max(d.mat_min_v, d.mat_rel_v * ref))
         ink = v < d.ink_rel_v * ref
         around = cv2.dilate(v, self._around)
@@ -271,6 +272,34 @@ class DarkDashDetector(LaneDetector):
             return False
         (_, _), (a, b), _ = cv2.minAreaRect(g.astype(np.float32))
         return max(a, b) <= self.d.dash_max_real_m
+
+    def _line_piece(self, xs: np.ndarray, ys: np.ndarray) -> bool:
+        """A thin, nearly level blob whose ends both run on as a fainter dark line: a piece of a far
+        border line.  Seen from 4 cm up, the far border is a line 1-2 pixels high along the horizon,
+        and its faintest stretches fall above the ink threshold, leaving dash-sized pieces with mat
+        above and below (run 2026-12-27, fix1: the line jumped onto the far outer border at 42-45 s).
+        A dash ends in white mat: across a gap (1.5 cm, ~12 px seen sideways at 0.4 m) the mat
+        is back to >= 0.9 of its brightness within a few pixels."""
+        d = self.d
+        if int(ys.max()) - int(ys.min()) + 1 > d.piece_max_rows or getattr(self, "_v", None) is None:
+            return False
+        v, h, w = self._v, self._v.shape[0], self._v.shape[1]
+        x0, x1 = int(xs.min()), int(xs.max())
+        slope = float(np.polyfit(xs, ys, 1)[0]) if x1 > x0 else 0.0
+        for end, step in ((x0, -1), (x1, 1)):
+            y_end = float(ys[xs == end].mean())
+            light = 0.0
+            for k in range(2, d.piece_reach_px + 1):
+                x = end + step * k
+                if not 0 <= x < w:
+                    break                                    # (beyond the picture: may go on)
+                y = int(round(y_end + slope * step * k))
+                col = v[max(0, y - 1):min(h, y + 2), x]
+                if col.size:
+                    light = max(light, float(col.min()))     # (the darkest of 3 rows: the line may drift)
+            if light >= d.piece_rel_v * self._ref:
+                return False                                 # mat at this end: a dash
+        return True
 
     def _linked(self, a: _Dash, b: _Dash, gap: float) -> bool:
         """Dash centres close enough to be neighbours on the line (gap: in the simple model)."""

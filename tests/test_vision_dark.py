@@ -385,6 +385,36 @@ def test_the_long_dashes_of_the_narrow_white_mat_are_dashes():
     assert est.source == "dashes" and est.n_dashes >= 3 and est.dashes_m[:, 0].min() < 0.15
 
 
+@pytest.mark.parametrize("name,near", [("white_mat_far_border.png", 2), ("white_mat_far_border_only.png", 0)])
+def test_pieces_of_the_far_border_are_no_dashes(name, near):
+    """Run 2026-12-27 (fix1) at 44.20 and 44.32 s (640x360 stills), anticlockwise into the top-right corner of
+    the 60 x 160 cm mat.  Seen from 4 cm up, the far outer border is a line 1-2 pixels high whose faintest
+    stretches are lighter than ink; its pieces passed as dashes, the line jumped onto the border and the car
+    stopped and backed up.  A dash ends in white mat, these pieces run on as a fainter line: only the near
+    dashes are left."""
+    det, frame = detector(), cv2.imread("tests/data/" + name)
+    for _ in range(6):                                  # a new line needs a few frames to be trusted
+        est = det.detect(frame)
+    assert all(q.y_bottom - q.y_top > 3 for q in det._dark.last_dashes)       # (the pieces: 1-2 rows high)
+    if near:
+        assert est.source == "dashes" and len(est.dashes_m) == near and est.dashes_m[:, 0].max() < 0.15
+    else:
+        assert est.source != "dashes"
+
+
+def test_a_thin_dash_that_ends_in_white_mat_is_still_a_dash():
+    """The far-border test drops only thin blobs that run on at both ends: the same piece with white mat
+    beside one of its ends is a dash again."""
+    lane = detector()
+    lane.detect(cv2.imread("tests/data/white_mat_far_border_only.png"))
+    det, ys, xs = lane._dark, np.full(20, 41), np.arange(300, 320)
+    det._v, det._ref = np.full((151, 640), 200, np.uint8), 200.0
+    det._v[41, 290:330] = 150                           # a faint line through the piece ...
+    assert det._line_piece(xs, ys)
+    det._v[41, 320:330] = 200                           # ... ending in white mat to the right
+    assert not det._line_piece(xs, ys)
+
+
 def test_mat_colours_can_be_limited_to_white():
     cfg = config()
     cfg.vision.dark.mat_colors = ("white",)

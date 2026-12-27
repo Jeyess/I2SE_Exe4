@@ -68,6 +68,9 @@ class DarkLineConfig:
     dash_min_area_m2: float = 1.8e-4      # dashes ~3.5e-4 .. 7e-4, in the U-turns only ~2e-4
     dash_min_width_m: float = 0.0065      # mean width: dashes 0.007-0.013, border scraps 0.005-0.007
     dash_slack_px: float = 2.0            # length tolerance in image rows (far dashes are blurred)
+    piece_max_rows: int = 3               # a blob this few rows high whose ends both run on, within
+    piece_reach_px: int = 8               # this many pixels, no lighter than this share of the mat, is a
+    piece_rel_v: float = 0.88             # piece of the far border line (pieces: <= 0.84; dashes: >= 0.9)
     chain_min_dashes: int = 2
     fit_max_reach_m: float = 0.45
     max_near_offset_m: float = 0.45
