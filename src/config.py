@@ -297,6 +297,30 @@ class ControllerConfig:
                                          # crawls at 2-4 cm/s)
     top_mps: float = 0.20                # faster than this on a straight: ease off, down to (mat_)corner_speed
     top_band_mps: float = 0.06           # ... when it is this much faster
+    # Lookahead brake (planner.look_ahead_m, the far dashes): a bend up there lowers top_mps, from
+    # look_bend_start (share of full lock) to look_mps at look_bend_full: a car rolling fast towards a
+    # corner slows down (to mat_entry_speed) before the steering asks for it.  Off: in the measured-car
+    # simulator every setting tried left the body 2-5 mm closer to the lines in some laps (real mat at
+    # 0.75 pace backwards: +2.7 mm instead of +7.6), and a flat 73 % cap there made laps 0.5 s slower.
+    # The steering-based braking already looks brake_ahead_m (+ brake_ahead_s of speed) ahead.
+    lookahead_brake: bool = False
+    look_bend_start: float = 0.5          # (0.3 counted nearly the whole white mat as a bend ahead)
+    look_bend_full: float = 0.9
+    look_mps: float = 0.15
+    # Straightaway boost: line straight near and far, lined up, known far ahead and with confidence for
+    # boost_after_s: top speed rises to boost_speed, never above speed_cap (--max-throttle; at 0x95 it
+    # changes nothing).  The real-speed ease-off (top_mps) stays: the boost helps a car that rolls slower
+    # than planned, it does not take a faster one into the next corner (with that limit at 0.26 m/s it
+    # did, and cut the inside line of a simulated 9 cm corner).  The first sign of a bend up ahead drops
+    # it at once.  Off: uncapped in the simulator it gained no lap time on the mats' short straights
+    # (24-run median 29.9 s either way) and one test lap (real mat backwards) then ended 1 cm over a line.
+    straight_boost: bool = False
+    boost_speed: float = 82.0            # 0x96; with --max-throttle 0x95 (77.3 %) the boost is capped away
+    boost_after_s: float = 0.25
+    boost_bend: float = 0.15             # look_demand and |steer| at most this
+    boost_angle: float = 0.12            # rad between car and line at most this
+    boost_clear_m: float = 0.32          # dashes known at least this far ahead
+    boost_confidence: float = 0.5
     push_rise: float = 1.1               # share per second
     lock_push_rise: float = 2.5          # ... crawling beside a painted border at full lock, mat edge far away
     caution_speed: float = 50.0          # throttle byte 0x8F, body about to touch a border line (45 % crawled
@@ -365,6 +389,11 @@ class ControllerConfig:
                                          # (0.3 cm spent turns in a simulated hairpin 4 cm inside the line)
     cross_blind_m: float = 0.003         # the same without dashes in view: the map may lag the car (run 12:39
                                          # planned 0.4-0.9 cm over, blind, and was over the line 3 s later)
+    cross_worse_m: float = 0.005         # ... and only if that is this much further over than the body is now:
+                                         # run 2026-12-27 16:36 (pink, 24.8 s) took the real line, 3 cm off the
+                                         # remembered one, for another; blind and "1.1 cm over" it, a path 1-3 mm
+                                         # worse turned in three points needlessly (with 2 mm).  Real saves
+                                         # (chicane) plan 4-4.5 cm worse than the body is.
     recover_wheel: float = 25.0          # turning: wheel at least this far from centre (<=25 % / >=75 %); the right
                                           # side has planner steps at 79.9 % and 89.9 % (run 2026-12-22 14:47)
     recover_tries: int = 3               # three-point turns per corner, then a real stop
@@ -482,6 +511,7 @@ class PlannerConfig:
     max_bend: float = 8.0                # 1/m, at most
     centre_from_borders: bool = True     # without dashes the lane centre is also half a lane from a border
     exit_ahead_m: float = 0.22           # out of a corner: the line must be nearly straight this far ...
+    look_ahead_m: float = 0.45           # lookahead for the speed: corners within this distance (far dashes)
     align_at_m: float = 0.10             # (angle between car and line measured here)
     speed_window_s: float = 0.32
     standstill_speed: float = 36.0       # above this throttle the real speed grows about linearly

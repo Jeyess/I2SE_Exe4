@@ -402,6 +402,29 @@ def test_three_point_turn_when_a_blind_turn_at_full_lock_ends():
     assert np.all(log[-20:, 1] == 0.0)
 
 
+def test_a_dash_on_the_remembered_line_ends_the_pull_out_even_off_its_dashes():
+    """Run 2026-12-27 17:16 (white mat): after backing up, a centre-line dash lay 1-2 cm from the remembered
+    line but 2-3 cm from its remembered dashes (the map drifts along the line while backing blind), so it never
+    counted as seen; the car stayed 3.2 s at full right lock, past the line, and took the far side of the
+    track.  Now such a dash ends the forward phase after relock_s; one beside the line does not."""
+    def pull_out(dash, n=12):
+        _, ctl = settle(estimate(row(0.05, 0.4, 0.0)))                       # remembered dashes every 5 cm
+        ctl.recover_count = 1
+        ctl.recover = {"phase": "forward", "side": 1, "t": 0.0, "dur": 0.0, "m": 0.0}
+        held = replace(estimate(np.array([dash])), source="hold")             # a lone dash, no chain
+        out = []
+        for _ in range(n):
+            ctl.update(held, DT)
+            out.append((ctl.recover is not None, ctl.planner.map.seen))
+        return np.array(out), ctl.cfg
+    on, c = pull_out([0.125, 0.0])                                            # on the line, between two dashes
+    frames = int(round(c.relock_s / DT))
+    assert on[:frames - 1, 0].all() and not on[frames - 1:, 0].any()         # ends after relock_s
+    assert not on[:frames, 1].any()                                           # never matched to the map's dashes
+    beside, _ = pull_out([0.125, 0.05])                                       # 5 cm beside the line
+    assert beside[:, 0].all()                                                 # keeps turning
+
+
 def test_no_three_point_turn_on_a_straight_stop_or_when_switched_off():
     _, ctl = settle(estimate(row(0.05, 0.4, 0.0)))                           # dashes lost going straight on
     assert blind_until_stop(ctl)[:, 1].min() == 0.0
@@ -575,6 +598,21 @@ def test_a_line_the_best_path_would_cross_is_a_stop_and_a_three_point_turn_not_a
     ctl = AutonomousController()
     ctl.recover_count = ctl.cfg.recover_tries                                 # (tries used up)
     assert planned(ctl, 30, over_m=-0.02, now_m=0.004).min() > 0.0
+
+
+def test_a_body_already_a_little_over_is_no_crossing_unless_the_path_makes_it_much_worse():
+    """Run 2026-12-27 16:36 (pink mat, 24.8 s): the real line, 3 cm beside the remembered one, was taken for
+    another; blind, the body counted as 1.1 cm over the lane and the best path 1-3 mm more.  That turned in
+    three points needlessly.  The chicane saves of the same run planned 4-4.5 cm worse than the body was."""
+    def blind(**plan):
+        ctl = AutonomousController()
+        ctl._cross_m = lambda: ctl.cfg.cross_blind_m                          # no dashes in view
+        return planned(ctl, 30, **plan)
+    assert blind(over_m=-0.014, now_m=-0.011).min() > 0.0                    # 3 mm worse: drives on
+    assert blind(over_m=-0.011 - 0.045, now_m=-0.011).min() < 0.0            # 4.5 cm worse: stop and back up
+    assert blind(over_m=-0.033, now_m=0.007).min() < 0.0                     # inside now, path 4 cm over (Ep 10)
+    seen = planned(AutonomousController(), 30, over_m=-0.020, now_m=0.025)   # chicane save (Ep 2), dashes in view
+    assert seen.min() < 0.0
 
 
 def test_blind_a_smaller_crossing_already_stops():
@@ -751,3 +789,70 @@ def test_too_fast_at_the_lock_for_the_lane_lets_the_car_slow_down_first():
     assert planned(AutonomousController(), 3, v=0.2, clearance_m=0.01)[-1] > 0.0
     assert planned(AutonomousController(), 3, v=0.05, clearance_m=-0.01)[-1] > 0.0
     assert planned(AutonomousController(), 3, v=0.2, clearance_m=-0.01, steer=0.0)[-1] > 0.0   # straight on
+
+
+# ------------------------------------------------ white mat: start mark, lookahead speed
+def test_a_smudged_dash_does_not_lose_the_straight_line_out_of_a_corner():
+    """Run 2026-12-27 (white mat, start/finish mark): just out of a right-hand corner the last dashes still
+    bent, a grey smudge hid the next dash, and the straight row of dashes 17 cm on was taken for another
+    line: the car lost the line and stood on the mark.  Three dashes in a row straight on along the
+    known line's direction continue it; a line across it, one beside it or only two dashes do not."""
+    arc = np.array([[0.02, -0.03], [0.07, -0.012], [0.12, -0.002], [0.15, 0.0]])  # out of a right bend
+    def after(seen):
+        m = LocalMap(PlannerConfig(), CAR)
+        m.update(arc, np.zeros((0, 2)), 0.0, DT)
+        m.update(seen, np.zeros((0, 2)), 0.0, DT)
+        return m.seen
+    assert after(row(0.31, 0.46, 0.0))                                        # straight on beyond the smudge
+    assert not after(np.array([[0.31, -0.05], [0.31, 0.0], [0.31, 0.05]]))    # across it
+    assert not after(row(0.31, 0.46, -0.05))                                  # beside it (away from the bend)
+    assert not after(row(0.31, 0.37, 0.0))                                    # two dashes only: too little
+
+
+def test_a_single_frame_find_takes_a_straight_row_further_on():
+    """The same mark seen by the 'hold' detector (one dash at a time): the row of far dashes straight
+    ahead extends the line, so the plan looks far ahead and does not brake for scraps of the mark."""
+    m = LocalMap(PlannerConfig(), CAR)
+    m.update(row(0.05, 0.16, 0.0), np.zeros((0, 2)), 0.0, DT)
+    before = m.path[-1].copy()
+    m.update(np.vstack([[0.10, 0.0], row(0.31, 0.46, 0.0)]), np.zeros((0, 2)), 0.0, DT, chained=False)
+    assert m.seen and m.path[-1][0] > before[0] + 0.25
+    m = LocalMap(PlannerConfig(), CAR)
+    m.update(row(0.05, 0.16, 0.0), np.zeros((0, 2)), 0.0, DT)
+    m.update(np.vstack([[0.10, 0.0], row(0.31, 0.46, 0.06)]), np.zeros((0, 2)), 0.0, DT, chained=False)
+    assert m.path[-1][0] < 0.2                                                # a row beside it is not taken
+
+
+def test_a_corner_in_the_far_dashes_slows_the_car_before_the_steering_asks():
+    """Lookahead brake (ControllerConfig.lookahead_brake): straight now (no steering, nothing bends within the braking distance) but the far
+    dashes bend: a car rolling fast towards that corner slows down before the wheel turns; a slow one
+    keeps its speed."""
+    c = ControllerConfig(speed_cap=77.3, lookahead_brake=True)
+    clear = dict(steer=0.0, demand=0.0, far_demand=0.0, look_demand=0.0, ahead_m=0.45, angle=0.0)
+    bend = dict(clear, look_demand=c.look_bend_full)
+    fast = c.top_mps - 0.01                                                   # fast for a corner, not for a straight
+    assert planned(AutonomousController(c), 25, v=fast, **clear)[-1] == pytest.approx(77.3)
+    assert planned(AutonomousController(c), 25, v=fast, **bend)[-1] < 77.3 - 3.0
+    off = ControllerConfig(speed_cap=77.3)                                    # off by default
+    assert planned(AutonomousController(off), 25, v=fast, **bend)[-1] == pytest.approx(77.3)
+    half = planned(AutonomousController(c), 25, v=fast,
+                   **dict(clear, look_demand=0.5 * (c.look_bend_start + c.look_bend_full)))[-1]
+    assert c.mat_entry_speed < half < 77.3
+    assert planned(AutonomousController(c), 25, v=0.10, **bend)[-1] == pytest.approx(77.3)   # slow: as before
+
+
+def test_straightaway_boost_builds_up_and_drops_at_once_for_a_bend_ahead():
+    """Straight near and far for boost_after_s: up to boost_speed, never above the cap; the first bend
+    in the far dashes takes it away in the same frame.  Off by default (ControllerConfig.straight_boost)."""
+    ctl = AutonomousController(ControllerConfig(speed_cap=100.0, straight_boost=True))
+    c = ctl.cfg
+    clear = dict(steer=0.0, demand=0.0, far_demand=0.0, look_demand=0.0, ahead_m=0.45, angle=0.0)
+    speeds = planned(ctl, 25, v=0.15, **clear)
+    assert speeds[0] == pytest.approx(c.max_speed) and speeds[-1] == pytest.approx(c.boost_speed)
+    assert planned(ctl, 1, v=0.15, **dict(clear, look_demand=c.look_bend_start))[-1] <= c.max_speed
+    capped = AutonomousController(ControllerConfig(speed_cap=77.3, straight_boost=True))
+    assert planned(capped, 25, v=0.15, **clear).max() <= 77.3
+    short = AutonomousController(ControllerConfig(speed_cap=100.0, straight_boost=True))   # dashes not far enough
+    assert planned(short, 25, v=0.15, **dict(clear, ahead_m=0.25)).max() <= c.max_speed
+    off = AutonomousController(ControllerConfig(speed_cap=100.0))
+    assert planned(off, 25, v=0.15, **clear).max() <= c.max_speed

@@ -162,6 +162,14 @@ class LocalMap:
             self.yaw += turn
         now = self._to_map(seen)
         if not chained:                                       # maybe the next dash after the known ones
+            if len(self.path) > 1:                            # ... or, past a gap (a smudged dash), a row of
+                d = self.path[-1] - self.path[-2]             # them further on, straight ahead
+                beyond = now[(now - self.path[-1]) @ d > 0.5 * c.dash_gap_m * float(np.hypot(*d))]
+                beyond = beyond[np.argsort(np.hypot(*(beyond - self.path[-1]).T))]
+                if (len(beyond) and float(np.hypot(*(beyond[0] - self.path[-1]))) > 1.6 * c.dash_gap_m
+                        and self._straight_on(beyond)):
+                    self.path = np.vstack([self.path, beyond])
+                    return True
             step = now - self.path[-1]
             gap = np.hypot(*step.T)
             i = int(gap.argmin())
@@ -194,8 +202,26 @@ class LocalMap:
         c = self.c
         if len(now) < 2 or len(self.path) < 2:
             return False
-        ext = self._bend_on(self.path, np.arange(0.01, 2.0 * c.extend_m, 0.005))
+        far = np.arange(0.01, 2.0 * c.extend_m, 0.005)
+        ext = self._bend_on(self.path, far)
         off = np.hypot(now[:2, None, 0] - ext[None, :, 0], now[:2, None, 1] - ext[None, :, 1]).min(1)
+        return bool((off < c.match_m).all()) or self._straight_on(now)
+
+    def _straight_on(self, now: np.ndarray) -> bool:
+        """The first three of these dashes (map frame, driving order) lie in a row on the known line's own
+        direction, beyond its last dash.  Just out of a corner the bend of the last few centimetres still
+        turns hard, and a smudged dash (the start mark of the white mat, run 2026-12-27) left a 17 cm gap:
+        the straight line beyond it was taken for another one and the car stood on the mark."""
+        c, p = self.c, self.path
+        if len(now) < 3 or len(p) < 2:
+            return False
+        arc = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(p, axis=0).T))])
+        a = p[min(int(np.searchsorted(arc, arc[-1] - c.bend_window_m)), len(p) - 2)]
+        d = (p[-1] - a) / max(float(np.hypot(*(p[-1] - a))), 1e-6)
+        if ((now[:3] - p[-1]) @ d).min() <= 0.0:
+            return False
+        ray = p[-1] + np.arange(0.01, 2.0 * c.extend_m, 0.005)[:, None] * d
+        off = np.hypot(now[:3, None, 0] - ray[None, :, 0], now[:3, None, 1] - ray[None, :, 1]).min(1)
         return bool((off < c.match_m).all())
 
     def line(self) -> np.ndarray:
@@ -232,6 +258,7 @@ class Plan:
     edge_m: float                            # smallest distance body - end of the mat on its first part
     demand: float                            # sharpest curvature of the line ahead, share of full lock
     far_demand: float = 0.0                  # the same up to exit_ahead_m
+    look_demand: float = 0.0                 # the same up to look_ahead_m: corners still far ahead
     ahead_m: float = 1.0                     # how far ahead real dashes are known
     angle: float = 0.0                       # rad between the car and the line just ahead (+ = line to the right)
     blocked: bool = False                    # even this path brings the body onto the mat's edge before a
@@ -417,6 +444,7 @@ class PathPlanner:
                     edge_m=float(to_edge[best, along <= c.stop_reach_m].min()), blocked=not free_path[best],
                     over_m=float(min(on_way.min(), clear[best, :k_stop].min())), now_m=now,
                     demand=self._demand(line), far_demand=self._demand(line, c.exit_ahead_m),
+                    look_demand=self._demand(line, c.look_ahead_m),
                     **self._outlook(line))
 
     def _wall_free(self, wall, poses, x, y, a, along) -> np.ndarray:
@@ -446,6 +474,14 @@ class PathPlanner:
         fwd, right = self.rim.T
         ca, sa = np.cos(pa)[..., None], np.sin(pa)[..., None]
         return self._look_up(grid, px[..., None] + fwd * ca - right * sa, py[..., None] + fwd * sa + right * ca).min(-1)
+
+    def near_line(self, points) -> float:
+        """Closest distance (m) of any of these points (car frame) to the remembered line; inf without either."""
+        line = self.map.line()
+        if len(points) == 0 or len(line) < 2:
+            return float("inf")
+        pts = np.asarray(points, float)
+        return float(np.hypot(pts[:, None, 0] - line[None, :, 0], pts[:, None, 1] - line[None, :, 1]).min())
 
     def line_side(self, reach: float) -> float:
         """Sideways offset (+ = right) of the line ``reach`` along it from its point nearest the car; 0 without one."""

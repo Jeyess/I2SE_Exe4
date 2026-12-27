@@ -87,6 +87,7 @@ class AutonomousController:
         self.blind_time = 0.0        # time spent in the present blind turn
         self.blind_m = 0.0           # distance driven in it (white mat)
         self.exit_cap = 100.0        # rises smoothly once the line ahead is clear and straight
+        self.straight_time = 0.0     # time the line has been straight near and far (straightaway boost)
         self.seen_time = 0.0         # time the dashes have been in view without a gap
         self.gave_up = False         # stopped; only seeing the dashes again releases it
         self.lock_time = 0.0         # time the wheels have been near full lock
@@ -186,14 +187,14 @@ class AutonomousController:
                             or self.low_share_time >= c.share_hold_s - 1e-6)
         plan = p.plan()
         if self.recover is not None:
-            out = self._turning_forward(plan, seen, share, dt)
+            out = self._turning_forward(plan, seen, share, dt, est.dashes_m)
             if out is not None:
                 return out
         # even the best path takes the body over a line before a stop could hold it (rather than crawl
         # across it at the lock: run 2026-12-23 12:39), or onto the mat's edge
         # (only where a three-point turn follows: a stop for good, or in front of a line, is worse)
         hard = plan is not None and self._at_lock(plan.steer * 50.0)
-        over = hard and plan.over_m < min(-self._cross_m(), plan.now_m - 0.002)
+        over = hard and plan.over_m < min(-self._cross_m(), plan.now_m - c.cross_worse_m)
         self.over_line = self.over_line + 1 if over else 0    # two frames: one is lane-model noise
         crossing = over and self.over_line >= 2 and (was_stopped or self._may_recover(True))
         blocked = plan is not None and (plan.blocked or crossing) and not was_stopped and hard
@@ -218,14 +219,24 @@ class AutonomousController:
             return self._start_recovery(int(math.copysign(1, side)), dt)
         if self.gave_up or plan is None:
             self.push = 0.0
+            self.straight_time = 0.0
             return self.wheel, 0.0
-        top = min(c.max_speed, c.speed_cap)
-        low = min(c.mat_corner_speed, top)
+        straight = (seen and est.confidence >= c.boost_confidence and plan.ahead_m >= c.boost_clear_m
+                    and max(plan.look_demand, plan.demand, abs(plan.steer)) <= c.boost_bend
+                    and abs(plan.angle) <= c.boost_angle)
+        self.straight_time = self.straight_time + dt if straight else 0.0
+        boost = c.straight_boost and self.straight_time >= c.boost_after_s
+        top = min(max(c.max_speed, c.boost_speed) if boost else c.max_speed, c.speed_cap)
+        low = min(c.mat_corner_speed, c.max_speed, c.speed_cap)
         entry = min(c.mat_entry_speed, low)
         need = max(plan.demand, abs(plan.steer))
         need = clamp((need - c.slow_steer_start) / max(c.slow_steer_full - c.slow_steer_start, 1e-6), 0.0, 1.0)
-        # the same throttle gives very different speeds: ease off when the car runs faster than planned
-        need = max(need, clamp((p.map.v - c.top_mps) / c.top_band_mps, 0.0, 1.0))
+        # the same throttle gives very different speeds: ease off when the car runs faster than planned;
+        # with lookahead_brake a corner coming up in the far dashes lowers that limit (off by default)
+        look = clamp((plan.look_demand - c.look_bend_start) / max(c.look_bend_full - c.look_bend_start, 1e-6),
+                     0.0, 1.0) if c.lookahead_brake else 0.0
+        limit = c.top_mps - (c.top_mps - c.look_mps) * look
+        need = max(need, clamp((p.map.v - limit) / c.top_band_mps, 0.0, 1.0))
         speed = top - (top - entry) * need
         # short chute: no top speed before a straight, lined-up piece of line is in view; then
         # back up smoothly
@@ -340,13 +351,18 @@ class AutonomousController:
     def _reverse_mps(self) -> float:
         return self.cfg.white_reverse_mps if self.white_mat else self.cfg.reverse_mps
 
-    def _turning_forward(self, plan, seen: bool, share: float, dt: float) -> Optional[Tuple[float, float]]:
+    def _turning_forward(self, plan, seen: bool, share: float, dt: float, dashes=()) -> Optional[Tuple[float, float]]:
         """Forward at the turning lock after backing up; None once the dashes are back (normal driving)."""
         c, p, r = self.cfg, self.planner, self.recover
         side = r["side"]
         r["t"] += dt
         r["m"] += p.map.v * dt
-        if seen and self.seen_time >= c.relock_s:
+        # a dash in view on the remembered line also means the line is back: backing up blind leaves the map
+        # a few cm off along the line, so single dashes miss the remembered ones (run 2026-12-27 17:16, white
+        # mat: 3.2 s at full right lock with a centre-line dash 1-2 cm from the line ahead, past the line,
+        # until the map gave the line up and took the far side of the track instead)
+        r["on"] = r.get("on", 0.0) + dt if p.near_line(dashes) < p.c.match_m else 0.0
+        if (seen and self.seen_time >= c.relock_s) or r["on"] >= c.relock_s - 1e-9:
             self.recover = None
             self.blind_time = self.blind_m = 0.0
             self.gave_up = False
