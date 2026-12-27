@@ -59,8 +59,9 @@ FPV Video Feed ──▶ Lane Center Detection ──▶ Control Loop (Wheel & S
 ├── sim/           # FPV simulator and its tracks
 ├── scripts/       # bench_test.py (interactive car bench test), probe_rtsp.py (read-only camera probe)
 ├── starter/       # Read-only course starter reference (WiFi FPV car control & sample videos)
-├── tests/         # pytest suite (185 tests) and test images in tests/data/
+├── tests/         # pytest suite (226 tests) and test images in tests/data/
 ├── recordings/    # Created by --record (original video, overlay video, CSV log); not tracked by git
+├── launch_mac.command, launch_windows.bat, launch_linux.sh   # one-click web launcher (src/launcher.py)
 ├── requirements.txt
 └── README.md
 
@@ -88,6 +89,28 @@ python src/main.py --mode sim --track primary --duration 60 --record
 
 ---
 
+## Web Launcher (no terminal needed)
+
+A local page that builds and runs the same `src/main.py` commands. It uses only the Python standard library, so there is nothing extra to install.
+
+| System | Start it |
+| :--- | :--- |
+| macOS | double-click `launch_mac.command` (the first time: right-click, then **Open**) |
+| Windows | double-click `launch_windows.bat` |
+| Linux | `./launch_linux.sh` (or open it from the file manager) |
+| Any | `python src/launcher.py` (`--port 9000`, `--no-browser`) |
+
+Each script uses `.venv`'s Python if it exists, otherwise `python3` / `python`. The page opens at `http://127.0.0.1:8765` (or the next free port). It only listens on this computer, and every request needs the page's own token.
+
+- **Modes:** Live Race, Simulator (track `primary` / `unseen`, manual driving) and Video Replay (type a path or pick a video from `starter/video/` or `recordings/`).
+- **Live defaults:** max throttle `0x95` (the verified race setting; `0x93` slow, `0x96` fast, or any byte from `0x84` to `0x9A`), black line color, 60 s, recording on. There is also a dry-run switch.
+- **Command preview:** the page shows the exact command before it runs, and refuses invalid values (a bad throttle byte, a duration that is not above 0).
+- **Runs:** one at a time, with the console output streamed live.
+- **EMERGENCY STOP** (or `Esc` on the page) interrupts the run like Ctrl+C, so `main.py` stops the car and saves its recordings. If the run is still going after 3 s, it is terminated. On Windows the run gets `CTRL_BREAK_EVENT` and is started through a one-line bootstrap that turns it into Ctrl+C. Closing the launcher (Ctrl+C in its window) stops a running race first.
+- **Recordings panel:** lists recent runs, and **Open Folder** shows each one in Finder / Explorer / the file manager.
+
+---
+
 ## Usage
 
 | What | Command |
@@ -102,7 +125,7 @@ python src/main.py --mode sim --track primary --duration 60 --record
 | Live, gentle first laps (throttle byte capped; below `0x8C` the car may stall in corners) | `python src/main.py --mode live --max-throttle 0x8E --record` |
 | Live mode with a local webcam instead of the car feed | `python src/main.py --mode live --camera 0` |
 | Live, recording folder labelled (e.g. by mat) | `python src/main.py --mode live --max-throttle 0x95 --record --tag pink-v2` |
-| Test suite (185 tests) | `pytest -v` |
+| Test suite (226 tests) | `pytest -v` |
 
 **Kill switch:** `ESC`, `q` or `SPACE` sets `Speed = 0`, `Wheel = 50`, disconnects and flushes the recordings. In live mode the car is also stopped if the main loop sends no new command for 0.4 s (`car.command_timeout_s`), and the run ends if the video stream delivers no frame for 5 s.
 
