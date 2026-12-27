@@ -308,13 +308,15 @@ class AutonomousController:
         self.recover_count += 1
         self.recover_ok_m = 0.0
         self.over_line = 0
-        self.recover = {"phase": "pause", "side": side, "t": 0.0, "dur": 0.0, "m": 0.0}
+        self.recover = {"phase": "pause", "side": side, "t": 0.0, "dur": 0.0, "m": 0.0,
+                        "hold": 50.0 + 50.0 * self.planner.steer_in_effect()}
         self.gave_up, self.push = False, 0.0
         return self._backing_up(dt)
 
     def _backing_up(self, dt: float) -> Tuple[float, float]:
-        """Pause (wheels to the other lock, or straight when that would swing the nose over the end of
-        the mat), back up, pause again (wheels to the turning lock).
+        """Pause (first the wheels stay put while the car rolls to a stop, then they go to the other lock, or
+        straight when that would swing the nose over the end of the mat), back up, pause again (wheels to
+        the turning lock).
         Backwards nothing is seen: the map is moved by dead reckoning at the assumed speed."""
         c, p, r = self.cfg, self.planner, self.recover
         r["t"] += dt
@@ -335,7 +337,7 @@ class AutonomousController:
                 self.recover, self.gave_up = None, True      # wheels stay where they are (run 2026-12-23 10:53
                 return self.wheel, 0.0                       # stood with them swung straight to no use)
             r.update(back=back, room=room)
-        if r["phase"] == "pause" and r["t"] > c.recover_pause_s + 1e-6:    # whole frames standing
+        if r["phase"] == "pause" and r["t"] > c.recover_hold_s + c.recover_pause_s + 1e-6:   # whole frames standing
             r.update(phase="back", t=0.0, dur=min(r["room"] / self._reverse_mps(), c.reverse_max_s))
         if r["phase"] == "back":
             if r["t"] <= r["dur"]:
@@ -346,7 +348,9 @@ class AutonomousController:
             r.update(phase="forward", t=0.0, m=0.0)
             self.blind_time = self.blind_m = self.seen_time = 0.0
             return 50.0 + 50.0 * side, c.recover_speed
-        return 50.0 + 50.0 * (r["back"] if r["phase"] == "pause" else side), 0.0
+        if r["phase"] == "pause":                            # the wheels it rolls on with, held while it stops
+            return (r["hold"] if r["t"] <= c.recover_hold_s + 1e-6 else 50.0 + 50.0 * r["back"]), 0.0
+        return 50.0 + 50.0 * side, 0.0
 
     def _reverse_mps(self) -> float:
         return self.cfg.white_reverse_mps if self.white_mat else self.cfg.reverse_mps

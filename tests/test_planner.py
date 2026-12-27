@@ -679,6 +679,21 @@ def test_dashes_further_on_along_the_known_line_continue_it():
     assert not after(row(0.33, 0.48, 0.05))                                   # beside it
 
 
+@pytest.mark.parametrize("yaw", [0.0, 1.0, -2.5])
+def test_dashes_further_on_continue_the_line_whichever_way_the_car_faces(yaw):
+    """Randomized simulator, 60 x 160 cm mat clockwise: after the start mark's 17 cm gap the next dashes,
+    1-2 mm from the real line, missed the known line's continuation by 18-24 cm, and the car drove blind,
+    turned three times and stopped.  The continuation took its bend from dash centres ~6 cm apart, so the
+    middle of the bend window fell on the last dash, and the heading came out as the map's own x axis;
+    only a car facing that way (as at the start, yaw 0) found its line again."""
+    m = LocalMap(PlannerConfig(), CAR)
+    m.yaw = yaw
+    m.update(row(0.05, 0.20, 0.0, 0.06), np.zeros((0, 2)), 0.0, DT)
+    m.update(row(0.35, 0.44, 0.0, 0.06), np.zeros((0, 2)), 0.0, DT)        # two dashes (three in a row also
+                                                                               # continue it: _straight_on)
+    assert m.seen
+
+
 def test_bits_of_a_thick_dash_are_no_border_but_a_line_across_the_lane_is():
     """Run 2026-12-23 17:48: scraps of the narrow white mat's thick dashes came out as border points on the
     line; the body "touched" them and the car crawled at 50 % on straights."""
@@ -697,6 +712,23 @@ def test_a_wheel_a_hair_short_of_the_hard_turn_step_still_counts():
     ctl = AutonomousController()
     ctl.wheel = 74.9996
     assert ctl._may_recover()
+
+
+def test_a_three_point_turn_lets_the_car_stop_before_it_swings_the_wheels():
+    """Simulated 60 x 160 cm mat, anticlockwise: the stop takes effect one response delay late and the car
+    rolls on.  With the wheels swung to the other lock at once, that roll steered the nose out of the corner
+    over the outer line (4 mm inside at the stop, 11 mm over).  The wheels the car rolls on with (from the
+    command one response delay ago, not the last one) stay for recover_hold_s, then go to the other lock."""
+    ctl = AutonomousController()
+    c = ctl.cfg
+    for steer in [-1.0] * 11 + [0.6] * 3:            # full left lock in effect; the last commands steered right
+        ctl.planner.note_command(steer, DT, 68.0)
+    ctl.wheel = 80.0
+    out = [ctl._start_recovery(-1, DT)] + [ctl._backing_up(DT) for _ in range(12)]
+    hold = int(round(c.recover_hold_s / DT))
+    assert all(o == (0.0, 0.0) for o in out[:hold])                             # left lock, standing
+    assert all(o == (100.0, 0.0) for o in out[hold:hold + int(round(c.recover_pause_s / DT))])
+    assert out[-1][0] == 100.0 and out[-1][1] < 0.0                            # then backs up at right lock
 
 
 def test_a_blind_car_may_be_further_on_than_the_map_says():

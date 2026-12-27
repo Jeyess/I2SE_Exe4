@@ -408,6 +408,11 @@ class ControllerConfig:
     recover_reset_m: float = 0.15        # tries count again from 0 after this much normal driving
     recover_pause_s: float = 0.2         # standing still before and after backing up; the wheels jump to the
                                          # other lock at its start (0.3 s with a 0.22 s ramp left the servo ~0.08 s)
+    recover_hold_s: float = 0.2          # ... before which the wheels stay where they are: the stop takes effect only
+                                         # after the response delay, and the car rolls on; swung to the other lock at
+                                         # once, it steered the nose out of the corner over the outer line (simulated
+                                         # 60 x 160 cm mat, anticlockwise: stopped 4 mm inside, 11 mm over by the time
+                                         # it backed up)
     reverse_speed: float = 66.7          # backwards, same scale as forward: 66.7 % -> 0x6E (floor check 2026-12-22)
     reverse_mps: float = 0.023           # real backing speed at full lock on the pink mat (0x6E: 2.3 cm in 1 s)
     white_reverse_mps: float = 0.045     # ... on the white mat 3.4-5.8 cm/s (camera pan, run 2026-12-23 11:50), the

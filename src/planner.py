@@ -203,7 +203,10 @@ class LocalMap:
         if len(now) < 2 or len(self.path) < 2:
             return False
         far = np.arange(0.01, 2.0 * c.extend_m, 0.005)
-        ext = self._bend_on(self.path, far)
+        # (along the smoothed line, as line() does: the dash centres lie ~6 cm apart, more than half the
+        # bend window, so on them its middle fell on the last dash and the bend came out as nonsense; after
+        # the start mark's gap a car 1-2 cm from the line missed its own line by 18-24 cm and drove blind)
+        ext = self._bend_on(self._smooth(self.path), far)
         off = np.hypot(now[:2, None, 0] - ext[None, :, 0], now[:2, None, 1] - ext[None, :, 1]).min(1)
         return bool((off < c.match_m).all()) or self._straight_on(now)
 
@@ -231,12 +234,18 @@ class LocalMap:
         p = self.to_car(self.path)
         if len(p) < 2:
             return p
-        for _ in range(2):                                    # corner cutting, as in the detector
-            a, b = p[:-1], p[1:]
-            p = np.vstack([p[:1], np.stack([0.75 * a + 0.25 * b, 0.25 * a + 0.75 * b], 1).reshape(-1, 2), p[-1:]])
+        p = self._smooth(p)
         head, tail = p[0] - p[min(4, len(p) - 1)], p[-1] - p[-min(4, len(p))]
         far = np.linspace(0.02, self.c.extend_m, 12)
         return np.vstack([p[0] + far[::-1, None] * head / max(np.hypot(*head), 1e-6), p, self._bend_on(p, far)])
+
+    @staticmethod
+    def _smooth(p: np.ndarray) -> np.ndarray:
+        """Corner cutting, as in the detector."""
+        for _ in range(2):
+            a, b = p[:-1], p[1:]
+            p = np.vstack([p[:1], np.stack([0.75 * a + 0.25 * b, 0.25 * a + 0.75 * b], 1).reshape(-1, 2), p[-1:]])
+        return p
 
     def _bend_on(self, p: np.ndarray, far: np.ndarray) -> np.ndarray:
         """Points ``far`` beyond the end of ``p``, on the arc that its last ``bend_window_m`` follow."""
@@ -298,7 +307,11 @@ class PathPlanner:
 
     def in_effect(self) -> float:
         """Curvature the car is showing now, i.e. from the command one response delay ago."""
-        return float(self.vehicle.curvature(self._sent[0][1] if self._sent else self.steer))
+        return float(self.vehicle.curvature(self.steer_in_effect()))
+
+    def steer_in_effect(self) -> float:
+        """Steering (-1..1) the car is showing now, i.e. from the command one response delay ago."""
+        return self._sent[0][1] if self._sent else self.steer
 
     def throttle_in_effect(self) -> Optional[float]:
         return self._sent[0][2] if self._sent else None
