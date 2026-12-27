@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from sim.fpv_sim import FPVSimulator
-from src.config import Config
+from src.config import Config, VehicleConfig
 from src.controller import AutonomousController
 from src.vision import LaneDetector
 from tests.synthetic import MAT_SCALE, MeasuredCar, real_mat_track, reverse, road_frame, white_mat_track
@@ -145,6 +145,17 @@ def test_whole_body_stays_inside_the_lines_on_the_real_mat(backwards, pace):
     cfg.vehicle.left_lock_curvature = 7.4
     check_lap(reverse(track) if backwards else track, pace=pace, cfg=cfg, seconds=120,
               clear=REAL_MAT_CLEAR.get((pace, backwards), 0.005))
+
+
+@pytest.mark.parametrize("backwards,clear", [(False, -0.007),    # clockwise (-4.0 mm)
+                                             (True, 0.005)])     # anticlockwise (+8.0 mm, one three-point turn)
+def test_whole_body_stays_inside_the_lines_on_the_60x160_white_mat(backwards, clear):
+    """The 60 x 160 cm white mat (photo from above, 2026-12-27): corners of 12-17 cm radius, tighter
+    than the car's full lock (13.5 cm right, 17 cm left), on a 12 cm lane.  The car as configured."""
+    track = real_mat_track("white_mat_60x160")
+    car, log = check_lap(reverse(track) if backwards else track, left=VehicleConfig().left_lock_curvature,
+                         seconds=120, clear=clear)
+    assert log[:, 3].min() > 0.02                                             # never near the end of the mat
 
 
 @pytest.mark.parametrize("name,backwards,left", [

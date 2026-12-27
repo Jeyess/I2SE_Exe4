@@ -61,7 +61,7 @@ FPV Video Feed ──▶ Lane Center Detection ──▶ Control Loop (Wheel & S
 ├── sim/           # FPV simulator and its tracks
 ├── scripts/       # bench_test.py (interactive car bench test), probe_rtsp.py (read-only camera probe)
 ├── starter/       # Read-only course starter reference (WiFi FPV car control & sample videos)
-├── tests/         # pytest suite: 234 tests (191 for the car, 43 in test_launcher.py); test images in tests/data/
+├── tests/         # pytest suite: 236 tests (193 for the car, 43 in test_launcher.py); test images and two mats seen from above (lab_mat, white_mat_60x160) in tests/data/
 ├── recordings/    # Created by --record (original video, overlay video, CSV log); not tracked by git
 ├── launch_mac.command    # one-click web launcher, macOS
 ├── launch_windows.bat    # one-click web launcher, Windows
@@ -135,7 +135,7 @@ Each script uses `.venv`'s Python if it exists. Otherwise the macOS and Linux sc
 | Live mode with a local webcam instead of the car feed | `python src/main.py --mode live --camera 0` |
 | Web launcher (browser page, no typing) | `python src/launcher.py` |
 | Live, recording folder labelled (e.g. by mat) | `python src/main.py --mode live --max-throttle 0x95 --record --tag pink-v2` |
-| Test suite (234 tests) | `pytest -v` |
+| Test suite (236 tests) | `pytest -v` |
 
 **Kill switch:** `ESC`, `q` or `SPACE` sets `Speed = 0`, `Wheel = 50`, disconnects and flushes the recordings. In live mode the car is also stopped if the main loop sends no new command for 0.4 s (`car.command_timeout_s`), and the run ends if the video stream delivers no frame for 5 s.
 

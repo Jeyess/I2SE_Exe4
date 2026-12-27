@@ -43,16 +43,18 @@ def road_frame(det: LaneDetector, offset_m: float = 0.0, curve: float = 0.0,
     return img.astype(np.uint8)
 
 
-def real_mat_track():
-    """The real mat (photo from above): true dashes, borders and corner shapes, 13 cm lane."""
+def real_mat_track(name: str = "lab_mat"):
+    """A real mat (photo from above): true dashes, borders and corner shapes.  ``lab_mat``: the S-shaped
+    mat "#1" (13 cm lane); ``white_mat_60x160``: the 60 x 160 cm white mat (12.1 cm lane, corners of
+    12-17 cm radius, tighter than the car's full lock), driven clockwise."""
     import json
     from pathlib import Path
 
     from sim.tracks import Track, _resample_closed, _smooth_closed
 
     data = Path(__file__).parent / "data"
-    info = json.loads((data / "lab_mat.json").read_text(encoding="utf-8"))
-    texture = cv2.imread(str(data / "lab_mat.jpg"))
+    info = json.loads((data / f"{name}.json").read_text(encoding="utf-8"))
+    texture = cv2.imread(str(data / f"{name}.jpg"))
     h, w = texture.shape[:2]
     ppm = info["px_per_m"]
 
@@ -60,7 +62,7 @@ def real_mat_track():
         px = np.asarray(px, float)
         return np.stack([px[:, 0], h - px[:, 1]], 1) / ppm
     line = _resample_closed(_smooth_closed(_resample_closed(world(info["dashes"]), 0.002), 5.0), 0.002)
-    return Track("real", (w / ppm, h / ppm), line, 0.13, 0.002, texture, ppm,
+    return Track("real", (w / ppm, h / ppm), line, info.get("lane_m", 0.13), 0.002, texture, ppm,
                  borders=(world(info["outer_border"]), world(info["inner_border"])))
 
 
