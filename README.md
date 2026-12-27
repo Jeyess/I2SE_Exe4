@@ -55,13 +55,16 @@ FPV Video Feed ──▶ Lane Center Detection ──▶ Control Loop (Wheel & S
 
 ```text
 ├── docs/          # SRS, simulation review, testing strategy, training & benchmarks, results
-├── src/           # Vision (asphalt + mat detectors), path planner, control loop, car protocol, overlay, recorder
+├── src/           # Vision (asphalt + mat detectors), path planner, control loop, car protocol, overlay, recorder,
+│                  #   main.py (command line) and launcher.py (web launcher)
 ├── sim/           # FPV simulator and its tracks
 ├── scripts/       # bench_test.py (interactive car bench test), probe_rtsp.py (read-only camera probe)
 ├── starter/       # Read-only course starter reference (WiFi FPV car control & sample videos)
-├── tests/         # pytest suite (226 tests) and test images in tests/data/
+├── tests/         # pytest suite: 226 tests (185 for the car, 41 in test_launcher.py); test images in tests/data/
 ├── recordings/    # Created by --record (original video, overlay video, CSV log); not tracked by git
-├── launch_mac.command, launch_windows.bat, launch_linux.sh   # one-click web launcher (src/launcher.py)
+├── launch_mac.command    # one-click web launcher, macOS
+├── launch_windows.bat    # one-click web launcher, Windows
+├── launch_linux.sh       # one-click web launcher, Linux
 ├── requirements.txt
 └── README.md
 
@@ -73,41 +76,46 @@ FPV Video Feed ──▶ Lane Center Detection ──▶ Control Loop (Wheel & S
 
 Designed so any student can run it in under 2 minutes:
 
+You need Python 3.9 or newer.
+
 ```bash
-# 1. Clone the repository
+# 1. Get the code: clone it, or download the ZIP from GitHub and unzip it
 git clone https://github.com/<your-username>/<repo-name>.git
 cd <repo-name>
 
-# 2. Install dependencies
-python -m venv .venv
-source .venv/bin/activate   # On Windows: .venv\Scripts\activate
+# 2. Install dependencies into .venv (the one-click launchers use it automatically)
+python3 -m venv .venv               # On Windows: py -m venv .venv
+source .venv/bin/activate           # On Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
 # 3. Watch the car race itself in the FPV simulator
 python src/main.py --mode sim --track primary --duration 60 --record
 ```
 
+Or, after step 2, start the [Web Launcher](#web-launcher-no-terminal-needed) and click instead of typing.
+
 ---
 
 ## Web Launcher (no terminal needed)
 
-A local page that builds and runs the same `src/main.py` commands. It uses only the Python standard library, so there is nothing extra to install.
+A local page that builds and runs the same `src/main.py` commands. It adds no dependencies of its own, but it reads the car's settings from `src/config.py`, which needs numpy. So do step 2 of the Quick Start first: without it the launcher stops with `No module named 'numpy'`.
 
 | System | Start it |
 | :--- | :--- |
 | macOS | double-click `launch_mac.command` (the first time: right-click, then **Open**) |
 | Windows | double-click `launch_windows.bat` |
-| Linux | `./launch_linux.sh` (or open it from the file manager) |
-| Any | `python src/launcher.py` (`--port 9000`, `--no-browser`) |
+| Linux | `./launch_linux.sh`, or `sh launch_linux.sh` if the file lost its executable bit (e.g. from a ZIP) |
+| Any | `python src/launcher.py` (`--port 9000` = first port to try, `--no-browser`) |
 
-Each script uses `.venv`'s Python if it exists, otherwise `python3` / `python`. The page opens at `http://127.0.0.1:8765` (or the next free port). It only listens on this computer, and every request needs the page's own token.
+Each script uses `.venv`'s Python if it exists. Otherwise the macOS and Linux scripts use `python3`, then `python`; the Windows script uses `python`, then `python3`. The page opens at `http://127.0.0.1:8765`, or at the next free port of the 20 after it, or any free port. It only listens on this computer and every request needs the page's own token. It uses system fonts and inline icons only, so it works on the car's Wi-Fi without internet.
 
-- **Modes:** Live Race, Simulator (track `primary` / `unseen`, manual driving) and Video Replay (type a path or pick a video from `starter/video/` or `recordings/`).
-- **Live defaults:** max throttle `0x95` (the verified race setting; `0x93` slow, `0x96` fast, or any byte from `0x84` to `0x9A`), black line color, 60 s, recording on. There is also a dry-run switch.
-- **Command preview:** the page shows the exact command before it runs, and refuses invalid values (a bad throttle byte, a duration that is not above 0).
-- **Runs:** one at a time, with the console output streamed live.
+- **Modes:** Live Race, Simulator (track `primary` / `unseen`, manual keyboard driving) and Video Replay (pick a video from `starter/video/` or `recordings/`, or type a path). Each tab has its own start button: **Start Live Race** (or **Start Dry Run**), **Run Simulator**, **Play Video**.
+- **Live defaults:** Speed *Race — 77% (Recommended, `0x95`)*; the other presets are *Safe / Slow — 68% (`0x93`)*, *Fast — 82% (`0x96`)*, or a custom byte from `0x84` to `0x9A`. Black line color, 60 s, recording on, Dry run off. The Simulator also defaults to 60 s; Video Replay plays the whole video unless a duration is set.
+- **Checks:** invalid values (a bad throttle byte, a duration not above 0 or over 3600 s, a missing video file, a bad run name) are shown above the buttons, and the run cannot start. **Show CLI command** opens the exact `src/main.py` command that will run. A live race that is not a dry run asks for confirmation first.
+- **Runs:** one at a time. The status pill shows Idle / Running (with the elapsed and planned time) / Stopping, and the console streams the output live; while idle it shows three quick-start steps for the chosen tab.
 - **EMERGENCY STOP** (or `Esc` on the page) interrupts the run like Ctrl+C, so `main.py` stops the car and saves its recordings. If the run is still going after 3 s, it is terminated. On Windows the run gets `CTRL_BREAK_EVENT` and is started through a one-line bootstrap that turns it into Ctrl+C. Closing the launcher (Ctrl+C in its window) stops a running race first.
-- **Recordings panel:** lists recent runs, and **Open Folder** shows each one in Finder / Explorer / the file manager.
+- **Tests:** `tests/test_launcher.py` checks the commands it builds against `src/main.py`'s own argument parser, the input checks, and the HTTP API. It uses a stand-in script, never `main.py` or the car.
+- **Recordings panel:** lists the 30 most recent runs, tagged Live / Dry run / Sim / Video and with the throttle byte where the folder name says so; **Open Folder** shows one in Finder / Explorer / the file manager.
 
 ---
 
@@ -124,6 +132,7 @@ Each script uses `.venv`'s Python if it exists, otherwise `python3` / `python`. 
 | Live, dry run: video, vision, overlay and recording, but no commands sent | `python src/main.py --mode live --dry-run --record` |
 | Live, gentle first laps (throttle byte capped; below `0x8C` the car may stall in corners) | `python src/main.py --mode live --max-throttle 0x8E --record` |
 | Live mode with a local webcam instead of the car feed | `python src/main.py --mode live --camera 0` |
+| Web launcher (browser page, no typing) | `python src/launcher.py` |
 | Live, recording folder labelled (e.g. by mat) | `python src/main.py --mode live --max-throttle 0x95 --record --tag pink-v2` |
 | Test suite (226 tests) | `pytest -v` |
 
