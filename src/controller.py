@@ -187,7 +187,7 @@ class AutonomousController:
                             or self.low_share_time >= c.share_hold_s - 1e-6)
         plan = p.plan()
         if self.recover is not None:
-            out = self._turning_forward(plan, seen, share, dt)
+            out = self._turning_forward(plan, seen, share, dt, est.dashes_m)
             if out is not None:
                 return out
         # even the best path takes the body over a line before a stop could hold it (rather than crawl
@@ -351,13 +351,18 @@ class AutonomousController:
     def _reverse_mps(self) -> float:
         return self.cfg.white_reverse_mps if self.white_mat else self.cfg.reverse_mps
 
-    def _turning_forward(self, plan, seen: bool, share: float, dt: float) -> Optional[Tuple[float, float]]:
+    def _turning_forward(self, plan, seen: bool, share: float, dt: float, dashes=()) -> Optional[Tuple[float, float]]:
         """Forward at the turning lock after backing up; None once the dashes are back (normal driving)."""
         c, p, r = self.cfg, self.planner, self.recover
         side = r["side"]
         r["t"] += dt
         r["m"] += p.map.v * dt
-        if seen and self.seen_time >= c.relock_s:
+        # a dash in view on the remembered line also means the line is back: backing up blind leaves the map
+        # a few cm off along the line, so single dashes miss the remembered ones (run 2026-12-27 17:16, white
+        # mat: 3.2 s at full right lock with a centre-line dash 1-2 cm from the line ahead, past the line,
+        # until the map gave the line up and took the far side of the track instead)
+        r["on"] = r.get("on", 0.0) + dt if p.near_line(dashes) < p.c.match_m else 0.0
+        if (seen and self.seen_time >= c.relock_s) or r["on"] >= c.relock_s - 1e-9:
             self.recover = None
             self.blind_time = self.blind_m = 0.0
             self.gave_up = False

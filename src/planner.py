@@ -475,6 +475,14 @@ class PathPlanner:
         ca, sa = np.cos(pa)[..., None], np.sin(pa)[..., None]
         return self._look_up(grid, px[..., None] + fwd * ca - right * sa, py[..., None] + fwd * sa + right * ca).min(-1)
 
+    def near_line(self, points) -> float:
+        """Closest distance (m) of any of these points (car frame) to the remembered line; inf without either."""
+        line = self.map.line()
+        if len(points) == 0 or len(line) < 2:
+            return float("inf")
+        pts = np.asarray(points, float)
+        return float(np.hypot(pts[:, None, 0] - line[None, :, 0], pts[:, None, 1] - line[None, :, 1]).min())
+
     def line_side(self, reach: float) -> float:
         """Sideways offset (+ = right) of the line ``reach`` along it from its point nearest the car; 0 without one."""
         line = self.map.line()

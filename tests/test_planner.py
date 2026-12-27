@@ -402,6 +402,29 @@ def test_three_point_turn_when_a_blind_turn_at_full_lock_ends():
     assert np.all(log[-20:, 1] == 0.0)
 
 
+def test_a_dash_on_the_remembered_line_ends_the_pull_out_even_off_its_dashes():
+    """Run 2026-12-27 17:16 (white mat): after backing up, a centre-line dash lay 1-2 cm from the remembered
+    line but 2-3 cm from its remembered dashes (the map drifts along the line while backing blind), so it never
+    counted as seen; the car stayed 3.2 s at full right lock, past the line, and took the far side of the
+    track.  Now such a dash ends the forward phase after relock_s; one beside the line does not."""
+    def pull_out(dash, n=12):
+        _, ctl = settle(estimate(row(0.05, 0.4, 0.0)))                       # remembered dashes every 5 cm
+        ctl.recover_count = 1
+        ctl.recover = {"phase": "forward", "side": 1, "t": 0.0, "dur": 0.0, "m": 0.0}
+        held = replace(estimate(np.array([dash])), source="hold")             # a lone dash, no chain
+        out = []
+        for _ in range(n):
+            ctl.update(held, DT)
+            out.append((ctl.recover is not None, ctl.planner.map.seen))
+        return np.array(out), ctl.cfg
+    on, c = pull_out([0.125, 0.0])                                            # on the line, between two dashes
+    frames = int(round(c.relock_s / DT))
+    assert on[:frames - 1, 0].all() and not on[frames - 1:, 0].any()         # ends after relock_s
+    assert not on[:frames, 1].any()                                           # never matched to the map's dashes
+    beside, _ = pull_out([0.125, 0.05])                                       # 5 cm beside the line
+    assert beside[:, 0].all()                                                 # keeps turning
+
+
 def test_no_three_point_turn_on_a_straight_stop_or_when_switched_off():
     _, ctl = settle(estimate(row(0.05, 0.4, 0.0)))                           # dashes lost going straight on
     assert blind_until_stop(ctl)[:, 1].min() == 0.0
