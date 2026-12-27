@@ -126,14 +126,16 @@ python src/main.py --mode sim --track primary --duration 60 --record
 
 Full autonomous laps on the physical mats, no interventions, all four wheels on the mat throughout.
 
-**Current build** (2026-12-23, all at `--max-throttle 0x95`, both directions on both mats, no boundary crossings and no off-mat excursions):
+**Current build** (9d505b1, all at `--max-throttle 0x95`, both directions on both mats, no boundary crossings and no off-mat excursions). The numbers come from the recordings' `commands_*.csv`. The forward throttle ran from 50 % to 77.3 % (the `0x95` cap), and every three-point turn backed up at 66.7 % (`0x6E`). Directions are as seen from the overhead camera:
 
-| Mat | Direction | Lap time | Three-point turns | Notes |
-|---|---|---|---|---|
-| White | counter-clockwise | ~22 s | 0 | |
-| White | clockwise | ~35 s, then ~34 s (2 laps back to back) | 1 per lap | reverses of ~1.14 s each; the white-mat reverse timing held with the pink mat in view behind it |
-| Pink | clockwise | ~36 s, then ~36 s (2 laps back to back) | not noted | |
-| Pink | counter-clockwise | ~43 s | 2 | both turned towards the side the line lies on (`recover_look_m`) |
+| Mat | Direction | Recording | Lap time | Three-point turns | Notes |
+|---|---|---|---|---|---|
+| White | clockwise | 22.5 s | ~22 s | 0 | |
+| White | counter-clockwise | 70.2 s, 2 laps | ~36 s, then ~34 s | 3: 1 in lap 1, 2 in lap 2 | reverses of 1.16-1.24 s each; the white-mat reverse timing held with the pink mat in view behind it (white mat detected on every frame) |
+| Pink | clockwise | 70.9 s, 2 laps | ~35 s, then ~35 s | 3: 1 in lap 1, 2 in lap 2 | reverses of 2.24-2.32 s each |
+| Pink | counter-clockwise | 43.4 s | ~43 s | 2 | reverses of 2.28-2.32 s; one turned right, one left, each towards the side the line lay on (`recover_look_m`) |
+
+Lap splits are estimated from when the onboard view and the steering trace repeat (to about 1 s).
 
 Every lap beats the goal of one full lap in under 1 minute.
 
