@@ -509,7 +509,7 @@ PAGE = r"""<!DOCTYPE html>
   .row { display:flex; gap:10px; } .row > * { flex:1; }
   .checks label { display:flex; align-items:center; gap:8px; font-weight:600; margin:6px 0; cursor:pointer; }
   .preview { font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; background:#f8fafc; border:1px solid var(--line);
-             border-radius:9px; padding:10px 12px; word-break:break-all; min-height:44px; }
+             border-radius:9px; padding:10px 12px; word-break:normal; overflow-wrap:anywhere; min-height:44px; }
   .preview.bad { color:var(--red); background:#fef2f2; border-color:#fecaca; font-family:inherit; }
   .actions { display:flex; gap:10px; margin-top:16px; }
   .btn { border:0; border-radius:11px; padding:13px 16px; font:inherit; font-weight:800; cursor:pointer; }
