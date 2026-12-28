@@ -33,6 +33,7 @@ from src.controller import (STOP_SPEED, STOP_WHEEL, AutonomousController,  # noq
                             RealCarInterface, SimCarInterface)
 from src.overlay import render_overlay  # noqa: E402
 from src.recorder import RaceRecorder, run_tag, safe_label  # noqa: E402
+from src.stream import FrameStream, Pacer  # noqa: E402
 from src.vision import LaneDetector  # noqa: E402
 
 KILL_KEYS = (27, ord("q"), ord(" "))
@@ -96,6 +97,8 @@ def run_sim(args, cfg: Config) -> int:
         clock = pygame.time.Clock()
 
     recorder = None
+    stream = FrameStream.from_env("sim")                 # the web launcher's Live View
+    pace = Pacer(car.fps) if stream and not show else None   # (the window paces itself)
     car.connect()
     try:
         if args.record:
@@ -130,6 +133,10 @@ def run_sim(args, cfg: Config) -> int:
             car.send(wheel, speed)
             if recorder:
                 recorder.write(frame, overlay, wheel, speed)
+            if stream:
+                stream.offer(overlay, est.valid)
+            if pace:
+                pace.wait()
             if show:
                 disp = overlay
                 if args.scale != 1.0:
@@ -146,6 +153,8 @@ def run_sim(args, cfg: Config) -> int:
         car.disconnect()
         if recorder:
             recorder.close()
+        if stream:
+            stream.close()
         if show:
             pygame.quit()
 
@@ -179,6 +188,8 @@ def run_video(args, cfg: Config) -> int:
     pipe = Pipeline(cfg)
     recorder = RaceRecorder(fps, (w, h), tag=run_tag("video", args.tag), cfg=cfg.recorder) if args.record else None
     limit = args.max_frames or (int(args.duration * fps) if args.duration else 0)
+    stream = FrameStream.from_env("video")               # the web launcher's Live View: at the video's pace
+    pace = Pacer(fps) if stream else None
     t_start = time.perf_counter()
     n = 0
     try:
@@ -188,9 +199,12 @@ def run_video(args, cfg: Config) -> int:
             ok, frame = cap.read()
             if not ok:
                 break
-            _, wheel, speed, overlay = pipe.process(frame, dt, [f"Frame {n}"])
+            est, wheel, speed, overlay = pipe.process(frame, dt, [f"Frame {n}"])
             if recorder:
                 recorder.write(frame, overlay, wheel, speed)
+            if stream:
+                stream.offer(overlay, est.valid)
+                pace.wait()
             n += 1
             if args.show_overlay:
                 cv2.imshow("Amazing Race - FPV overlay (ESC/q/SPACE = stop)",
@@ -204,6 +218,8 @@ def run_video(args, cfg: Config) -> int:
         cap.release()
         if recorder:
             recorder.close()
+        if stream:
+            stream.close()
         if args.show_overlay:
             cv2.destroyAllWindows()
     wall = time.perf_counter() - t_start
@@ -235,6 +251,7 @@ def run_live(args, cfg: Config) -> int:
     recorder = None
     rec_start = rec_end = 0.0
     show = not args.headless
+    stream = FrameStream.from_env("live")                # the web launcher's Live View
     t0 = time.monotonic()
     last = t0
     no_frame_since: Optional[float] = None
@@ -279,11 +296,13 @@ def run_live(args, cfg: Config) -> int:
             dt = min(max(now - last, 1e-3), 0.2)
             last = now
             lines = [f"Time left {max(0.0, duration - (now - t0)):4.1f}s"]
-            _, wheel, speed, overlay = pipe.process(frame, dt, lines)
+            est, wheel, speed, overlay = pipe.process(frame, dt, lines)
             car.send(wheel, speed)
             if recorder:
                 recorder.write(frame, overlay, wheel, speed)
                 rec_end = now
+            if stream:
+                stream.offer(overlay, est.valid)
             if show:
                 h, w = overlay.shape[:2]
                 cv2.imshow("Amazing Race - LIVE (ESC/q/SPACE = emergency stop)",
@@ -298,6 +317,8 @@ def run_live(args, cfg: Config) -> int:
         car.disconnect()
         if recorder:
             recorder.close()
+        if stream:
+            stream.close()
         if show:
             cv2.destroyAllWindows()
     print(f"[live] {pipe.summary()}")

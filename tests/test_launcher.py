@@ -56,6 +56,17 @@ def test_simulator_command_with_track_manual_and_duration():
     assert a.max_throttle is None and not a.dry_run and not a.show_overlay
 
 
+def test_manual_driving_keeps_its_window():
+    a = parsed(L.build_args({"mode": "sim", "manual": True, "headless": True}))
+    assert a.manual and not a.headless                       # the keys are read in the simulator's window
+    assert parsed(L.build_args({"mode": "sim", "headless": True})).headless
+
+
+def test_the_live_view_folder_and_files_are_the_ones_main_py_writes():
+    from src import stream
+    assert (L.STREAM_ENV, L.STREAM_FRAME, L.STREAM_INFO) == (stream.ENV, stream.FRAME, stream.INFO)
+
+
 def test_video_replay_command():
     args = L.build_args({"mode": "video", "video": VIDEO, "show_overlay": True, "record": True, "headless": True})
     a = parsed(args)
@@ -113,12 +124,19 @@ def test_bad_options_are_refused(opts, message):
 # -- HTTP API (with a stand-in for main.py) -------------------------------------------
 
 STAND_IN = """
-import signal, sys, time
+import json, os, signal, sys, time
 {ignore}
+view = os.environ.get("AMAZING_RACE_STREAM_DIR")         # the Live View folder, as main.py gets it
 print("stand-in started", sys.argv[1:], flush=True)
 try:
     for i in range(600):
         print("frame", i, flush=True)
+        if view:                                          # as src/stream.py: whole files, renamed into place
+            for name, data in (("frame.jpg", b"\\xff\\xd8 frame %d \\xff\\xd9" % i),
+                               ("stream.json", json.dumps({{"seq": i, "fps": 20.0, "detection": 97}}).encode())):
+                with open(os.path.join(view, name + ".tmp"), "wb") as f:
+                    f.write(data)
+                os.replace(os.path.join(view, name + ".tmp"), os.path.join(view, name))
         time.sleep(0.05)
 except KeyboardInterrupt:
     print("stopped cleanly", flush=True)
@@ -312,3 +330,39 @@ def test_a_missing_logo_is_a_404_and_the_page_keeps_its_own_icon(server, tmp_pat
     assert call(base, "/logo.png")[0] == 404
     code, page = call(base, "/")
     assert code == 200 and b'id="logofallback"' in page
+
+
+def test_live_view_streams_the_runs_frames_to_the_page(server):
+    base, launcher, _ = server()
+    t = launcher.token
+    assert call(base, "/api/frame", token=t)[0] == 404                         # nothing yet
+    assert api(base, "/api/start", {"mode": "sim"}, token=t)[0] == 200
+    s, _ = wait_for(base, t, lambda s, lines: s["view"]["has_frame"] and s["view"].get("seq", 0) >= 3)
+    assert s["view"]["live"] and s["view"]["mode"] == "sim" and s["view"]["fps"] == 20.0
+    assert s["view"]["detection"] == 97
+    # the pictures take the token in the query (an <img> sends no headers), and need it
+    assert call(base, "/api/frame")[0] == 403 and call(base, "/api/stream?token=wrong")[0] == 403
+    code, body = call(base, "/api/frame?token=" + t)
+    assert code == 200 and body.startswith(b"\xff\xd8 frame ")
+    req = urllib.request.Request(base + "/api/stream?token=" + t)
+    with urllib.request.urlopen(req, timeout=10) as r:                        # MJPEG: one part after another
+        assert r.headers["Content-Type"] == "multipart/x-mixed-replace; boundary=frame"
+        chunk = b""
+        while chunk.count(b"--frame") < 2:
+            chunk += r.read1(4096)
+    assert b"Content-Type: image/jpeg" in chunk and b"\xff\xd8 frame " in chunk
+    api(base, "/api/stop", {}, token=t)
+    s, _ = wait_for(base, t, lambda s, lines: s["state"] == "idle")
+    assert s["view"]["has_frame"] and not s["view"]["live"]                    # the last frame stays for the page
+    assert api(base, "/api/start", {"mode": "video", "video": VIDEO}, token=t)[0] == 200
+    s = api(base, "/api/status", token=t)[1]
+    assert s["view"]["mode"] == "video"                                         # a new run starts without the old frame
+    api(base, "/api/stop", {}, token=t)
+
+
+def test_the_page_defaults_to_the_live_view_and_keeps_the_console():
+    page = L.PAGE
+    assert 'id="tabview" class="on"' in page and 'id="tablog"' in page and 'id="console"' in page
+    assert 'id="clear"' in page and "EMERGENCY STOP" in page
+    assert 'id="window">' in page and 'id="overlay">' in page                  # separate windows: off by default
+    assert 'if (e.key === "Escape") emergencyStop();' in page                   # Esc on the page always stops

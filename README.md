@@ -100,7 +100,7 @@ FPV Video Feed ──▶ Lane Center Detection ──▶ Control Loop (Wheel & S
 ├── sim/           # FPV simulator and its tracks
 ├── scripts/       # bench_test.py (interactive car bench test), probe_rtsp.py (read-only camera probe)
 ├── starter/       # Read-only course starter reference (WiFi FPV car control & sample videos)
-├── tests/         # pytest suite: 245 tests (202 for the car, 43 in test_launcher.py); test images and two mats seen from above (lab_mat, white_mat_60x160) in tests/data/
+├── tests/         # pytest suite: 254 tests (207 for the car, 47 in test_launcher.py); test images and two mats seen from above (lab_mat, white_mat_60x160) in tests/data/
 ├── recordings/    # Created by --record (original video, overlay video, CSV log); not tracked by git
 ├── launch_mac.command    # one-click web launcher, macOS
 ├── launch_windows.bat    # one-click web launcher, Windows
@@ -152,9 +152,11 @@ Each script uses `.venv`'s Python if it exists. Otherwise the macOS and Linux sc
 - **Modes:** Live Race, Simulator (track `primary` / `unseen`, manual keyboard driving) and Video Replay (pick a video from `starter/video/` or `recordings/`, or type a path). Each tab has its own start button: **Start Live Race** (or **Start Dry Run**), **Run Simulator**, **Play Video**.
 - **Live defaults:** Speed *Race — 77% (Recommended, `0x95`)*; the other presets are *Safe / Slow — 68% (`0x93`)*, *Fast — 82% (`0x96`)*, or a custom byte from `0x84` to `0x9A`. Black line color, 60 s, recording on, Dry run off. The Simulator also defaults to 60 s; Video Replay plays the whole video unless a duration is set.
 - **Checks:** invalid values (a bad throttle byte, a duration not above 0 or over 3600 s, a missing video file, a bad run name) are shown above the buttons, and the run cannot start. **Show CLI command** opens the exact `src/main.py` command that will run. A live race that is not a dry run asks for confirmation first.
-- **Runs:** one at a time. The status pill shows Idle / Running (with the elapsed and planned time) / Stopping, and the console streams the output live; while idle it shows three quick-start steps for the chosen tab.
+- **Runs:** one at a time. The status pill shows Idle / Running (with the elapsed and planned time) / Stopping.
+- **Live View** (the default of the right-hand card): the run's camera with the vision/planner overlay, streamed into the page as MJPEG (`/api/stream`, ~15 FPS, 640 px wide), with a badge for the run (Live / Dry run / Simulator / Replay) and its frame rate and lane-detection share. `main.py` gets a folder from the launcher (`AMAZING_RACE_STREAM_DIR`) and keeps its latest frame there (`src/stream.py`: encoded off the control loop's thread); run from a terminal it writes nothing. Streamed to the page, the simulator and Video Replay run at real-time pace. While idle the card shows three quick-start steps for the chosen tab, and after a run its last frame. **Console** (next to Live View) shows `main.py`'s output, with **Clear**; a red dot there marks an error or a failed run.
+- **Video window:** off by default (*Also open a video window*), since the page shows the camera; on, the usual OpenCV / simulator window opens too, with its own `Esc` / `Q` / `Space`. Manual keyboard driving always opens it, as it reads the keys there.
 - **EMERGENCY STOP** (or `Esc` on the page) interrupts the run like Ctrl+C, so `main.py` stops the car and saves its recordings. If the run is still going after 3 s, it is terminated. On Windows the run gets `CTRL_BREAK_EVENT` and is started through a one-line bootstrap that turns it into Ctrl+C. Closing the launcher (Ctrl+C in its window) stops a running race first.
-- **Tests:** `tests/test_launcher.py` checks the commands it builds against `src/main.py`'s own argument parser, the input checks, and the HTTP API. It uses a stand-in script, never `main.py` or the car.
+- **Tests:** `tests/test_launcher.py` checks the commands it builds against `src/main.py`'s own argument parser, the input checks, the HTTP API and the Live View stream. It uses a stand-in script, never `main.py` or the car; `tests/test_stream.py` checks `src/stream.py` and a short video replay with it.
 - **Recordings panel:** lists the 30 most recent runs, tagged Live / Dry run / Sim / Video and with the throttle byte where the folder name says so; **Open Folder** shows one in Finder / Explorer / the file manager.
 
 ---
@@ -171,7 +173,7 @@ Each script uses `.venv`'s Python if it exists. Otherwise the macOS and Linux sc
 | Unseen track (generalization) | `python src/main.py --mode sim --track unseen --duration 60 --record` |
 | Manual keyboard driving (WASD / arrows) | `python src/main.py --mode sim --manual` |
 | Headless sim benchmark (no window, fast) | `python src/main.py --mode sim --track unseen --headless` |
-| Test suite (245 tests) | `pytest -v` |
+| Test suite (254 tests) | `pytest -v` |
 
 **Live RC Car & Video**
 

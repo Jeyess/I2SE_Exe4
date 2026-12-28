@@ -8,6 +8,10 @@ runs it (one run at a time) and streams its output.  EMERGENCY STOP sends the sa
 Ctrl+C, so ``main.py`` stops the car, disconnects and flushes its recordings; only if it has not
 exited after ``stop_timeout_s`` is it terminated.  The server listens on 127.0.0.1 only and every
 API call needs the page's per-session token, so other web pages cannot start a run.
+
+Live View: each run gets ``AMAZING_RACE_STREAM_DIR`` (a folder of the launcher's own); ``main.py``
+then keeps the latest overlay frame there (``src/stream.py``), and ``/api/stream`` sends it on to
+the page as MJPEG (``/api/frame``: the latest frame once).
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -45,6 +50,7 @@ VIDEO_EXTENSIONS = (".mp4", ".mov", ".avi", ".mkv")
 TAG_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 MAX_DURATION_S = 3600.0
 IS_WINDOWS = os.name == "nt"
+STREAM_ENV, STREAM_FRAME, STREAM_INFO = "AMAZING_RACE_STREAM_DIR", "frame.jpg", "stream.json"   # as src/stream.py
 
 # Windows has no SIGINT for another process.  CTRL_BREAK_EVENT is the clean interrupt there, but
 # by default it ends Python at once, skipping main.py's cleanup (stop packet, recordings).  So on
@@ -127,8 +133,8 @@ def build_args(opts: Dict, root: Path = ROOT) -> List[str]:
     duration = parse_duration(opts.get("duration"))
     if duration is not None:
         args += ["--duration", duration]
-    if opts.get("headless") and mode in ("sim", "live"):
-        args.append("--headless")
+    if opts.get("headless") and mode in ("sim", "live") and not (mode == "sim" and opts.get("manual")):
+        args.append("--headless")                            # (manual driving reads the keys in its window)
     if opts.get("record"):
         args.append("--record")
     tag = str(opts.get("tag") or "").strip()
@@ -176,14 +182,14 @@ class Runner:
         self._lines: List[str] = []
         self._first = 0                           # number of the oldest line still kept
 
-    def start(self, argv: List[str], shown: str = "") -> None:
+    def start(self, argv: List[str], shown: str = "", env: Optional[Dict[str, str]] = None) -> None:
         with self._lock:
             if self.proc is not None:
                 raise RuntimeError("a run is already in progress: stop it first")
             spawn = list(argv)
             kw = dict(cwd=str(self.cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                       text=True, encoding="utf-8", errors="replace", bufsize=1,
-                      env=dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8"))
+                      env=dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8", **(env or {})))
             if IS_WINDOWS:
                 spawn = spawn[:2] + ["-c", WINDOWS_BOOT] + spawn[2:]      # python -u -c BOOT src/main.py ...
                 kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -285,6 +291,10 @@ class Launcher:
         self.opener = opener
         self.runner = Runner(self.root, stop_timeout_s)
         self.token = secrets.token_urlsafe(16)
+        self._view = tempfile.TemporaryDirectory(prefix="amazing-race-view-")   # removed with the launcher
+        self.stream_dir = Path(self._view.name)
+        self.run_info: Dict = {}
+        self.closing = False
         allow_interrupts()
 
 
@@ -297,8 +307,35 @@ class Launcher:
     def start(self, opts: Dict) -> str:
         argv = self.command(opts)
         shown = show_command(argv, self.root)
-        self.runner.start(argv, shown)
+        if self.runner.state != "idle":
+            raise RuntimeError("a run is already in progress: stop it first")
+        for name in (STREAM_FRAME, STREAM_INFO):            # no frame of the last run passes for this one's
+            try:
+                (self.stream_dir / name).unlink()
+            except OSError:
+                pass
+        self.runner.start(argv, shown, env={STREAM_ENV: str(self.stream_dir)})
+        self.run_info = {"mode": opts.get("mode", "sim"), "dry_run": bool(opts.get("dry_run"))
+                         and opts.get("mode") == "live"}
         return shown
+
+    def frame(self) -> Optional[bytes]:
+        try:
+            return (self.stream_dir / STREAM_FRAME).read_bytes()
+        except OSError:
+            return None
+
+    def view(self) -> Dict:
+        """What the Live View shows: the run, whether frames are coming, and the run's own numbers."""
+        out = dict(self.run_info, has_frame=False, live=False)
+        try:
+            age = time.time() - (self.stream_dir / STREAM_FRAME).stat().st_mtime
+            out.update(has_frame=True, live=self.runner.state != "idle" and age < 2.0)
+            info = json.loads((self.stream_dir / STREAM_INFO).read_text("utf-8"))
+            out.update({k: info.get(k) for k in ("seq", "fps", "detection")})
+        except (OSError, ValueError):
+            pass
+        return out
 
     def list_recordings(self, limit: int = 30) -> List[Dict]:
         if not self.recordings.is_dir():
@@ -365,11 +402,12 @@ class Handler(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
         return host in ("127.0.0.1", "localhost")
 
-    def _api_ok(self) -> bool:
+    def _api_ok(self, token: str = "") -> bool:
+        """Token from the header; ``token`` from the query for the pictures (an <img> sends no headers)."""
         if not self._host_ok():
             self._json(403, {"error": "forbidden host"})
             return False
-        if not secrets.compare_digest(self.headers.get("X-Launcher-Token", ""), self.launcher.token):
+        if not secrets.compare_digest(self.headers.get("X-Launcher-Token", "") or token, self.launcher.token):
             self._json(403, {"error": "missing or wrong launcher token: reload the page"})
             return False
         return True
@@ -401,21 +439,57 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, logo, "image/png", cache="max-age=3600")
         if not url.path.startswith("/api/"):
             return self._json(404, {"error": "not found"})
-        if not self._api_ok():
+        query = parse_qs(url.query)
+        if not self._api_ok(query.get("token", [""])[0] if url.path in ("/api/stream", "/api/frame") else ""):
             return
         L = self.launcher
         if url.path == "/api/status":
             try:
-                since = int(parse_qs(url.query).get("since", ["0"])[0])
+                since = int(query.get("since", ["0"])[0])
             except ValueError:
                 since = 0
-            return self._json(200, L.runner.status(since))
+            return self._json(200, dict(L.runner.status(since), view=L.view()))
+        if url.path == "/api/frame":
+            frame = L.frame()
+            if frame is None:
+                return self._json(404, {"error": "no frame yet"})
+            return self._send(200, frame, "image/jpeg")
+        if url.path == "/api/stream":
+            return self._stream()
         if url.path == "/api/recordings":
             return self._json(200, {"folder": str(L.recordings), "exists": L.recordings.is_dir(),
                                     "runs": L.list_recordings()})
         if url.path == "/api/videos":
             return self._json(200, {"videos": L.list_videos()})
         return self._json(404, {"error": "not found"})
+
+    def _stream(self, idle_s: float = 3.0) -> None:
+        """MJPEG: every new frame as it comes; ends once no run is left and no frame came for ``idle_s``."""
+        L, path = self.launcher, self.launcher.stream_dir / STREAM_FRAME
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        seen, quiet_since = None, time.monotonic()
+        try:
+            while not L.closing:
+                try:
+                    stamp = path.stat().st_mtime_ns
+                except OSError:
+                    stamp = None
+                if stamp is not None and stamp != seen:
+                    frame = L.frame()
+                    if frame:
+                        seen, quiet_since = stamp, time.monotonic()
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                         + str(len(frame)).encode() + b"\r\n\r\n" + frame + b"\r\n")
+                        self.wfile.flush()
+                elif L.runner.state == "idle" and time.monotonic() - quiet_since > idle_s:
+                    break
+                time.sleep(0.02)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass                                             # the page went away or switched off the view
 
     def do_POST(self) -> None:
         url = urlparse(self.path)
@@ -478,6 +552,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     except KeyboardInterrupt:
         print("\nlauncher: stopping", flush=True)
     finally:
+        launcher.closing = True                          # ends the Live View streams
         launcher.runner.shutdown()
         server.server_close()
     return 0
@@ -606,21 +681,47 @@ PAGE = r"""<!DOCTYPE html>
   .note svg.i { color:#d97706; margin-top:1px; }
   kbd { font:12px var(--mono); padding:1px 5px; border:1px solid #e5d5a0; border-bottom-width:2px; border-radius:5px; background:#fff; }
 
-  /* console */
-  .console { height:380px; overflow:auto; margin:0; padding:14px 16px; border-radius:var(--radius); background:#0f172a; color:#e2e8f0;
+  /* live view / console card */
+  .viewtabs { display:inline-flex; gap:2px; padding:3px; background:#f1f5f9; border:1px solid var(--line); border-radius:10px; }
+  .viewtabs button { display:inline-flex; align-items:center; gap:6px; border:0; background:transparent; padding:5px 12px;
+                     border-radius:7px; font:inherit; font-size:13px; font-weight:700; color:var(--muted); cursor:pointer; }
+  .viewtabs button:hover { color:var(--ink); }
+  .viewtabs button.on { background:#fff; color:var(--ink); box-shadow:0 1px 2px rgba(15,23,42,.14); }
+  .viewtabs button:focus-visible { outline:3px solid #bfdbfe; outline-offset:1px; }
+  .viewtabs svg.i { width:15px; height:15px; }
+  .viewtabs .alert { width:7px; height:7px; border-radius:50%; background:var(--red); }
+  .badge { display:inline-flex; align-items:center; gap:7px; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:700;
+           background:#f1f5f9; color:#475569; border:1px solid var(--line); font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .badge .dot { width:7px; height:7px; border-radius:50%; background:#94a3b8; }
+  .badge.live { background:#fef2f2; color:#b91c1c; border-color:#fecaca; } .badge.live .dot { background:#dc2626; }
+  .badge.dry { background:var(--amber-soft); color:var(--amber); border-color:#fde68a; } .badge.dry .dot { background:#f59e0b; }
+  .badge.sim { background:var(--accent-soft); color:var(--accent-dark); border-color:#bfdbfe; } .badge.sim .dot { background:var(--accent); }
+  .badge.video { background:#f5f3ff; color:#6d28d9; border-color:#ddd6fe; } .badge.video .dot { background:#7c3aed; }
+  .badge.on .dot { animation:pulse 1.2s infinite; }
+  .view { position:relative; aspect-ratio:16/9; border-radius:var(--radius); overflow:hidden;
+          background:radial-gradient(120% 90% at 50% 0%, #1e293b 0%, #0f172a 70%); }
+  .view img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#0f172a; }
+  .view img.last { opacity:.5; }
+  .ph { position:absolute; inset:0; display:flex; flex-direction:column; justify-content:center; gap:12px; padding:24px 36px; color:#e2e8f0; }
+  .ph .cam { width:34px; height:34px; color:#64748b; }
+  .ph h3 { margin:0; font-size:18px; font-weight:800; color:#f8fafc; letter-spacing:-.01em; }
+  .ph p { margin:0; color:#94a3b8; font-size:13px; font-weight:700; text-transform:uppercase; letter-spacing:.06em; }
+  .steps { list-style:none; margin:4px 0 0; padding:0; display:flex; flex-direction:column; gap:11px; }
+  .steps li { display:flex; align-items:flex-start; gap:12px; }
+  .steps .n { flex:none; width:26px; height:26px; border-radius:50%; display:grid; place-items:center; font-weight:800; font-size:13px;
+              background:rgba(59,130,246,.16); color:#93c5fd; border:1px solid rgba(147,197,253,.35); }
+  .steps b { display:block; font-size:14.5px; color:#f1f5f9; }
+  .steps span { color:#94a3b8; font-size:13px; }
+  .corner { position:absolute; left:12px; top:12px; padding:4px 10px; border-radius:8px; background:rgba(15,23,42,.78);
+            color:#e2e8f0; font-size:12.5px; font-weight:700; }
+  .exitnote { position:absolute; left:12px; right:12px; bottom:12px; display:flex; align-items:center; gap:10px; padding:8px 8px 8px 14px;
+              border-radius:10px; background:rgba(127,29,29,.92); color:#fee2e2; font-size:13.5px; font-weight:600; }
+  .exitnote .ghost { margin-left:auto; }
+  .console { aspect-ratio:16/9; overflow:auto; margin:0; padding:14px 16px; border-radius:var(--radius); background:#0f172a; color:#e2e8f0;
              font:12.5px/1.6 var(--mono); white-space:pre-wrap; word-break:normal; overflow-wrap:anywhere; }
+  .console:empty::before { content:"No output yet. Start a run to see main.py's output here."; color:#64748b; }
   .console .sys { color:#93c5fd; font-weight:700; }
   .console .err { color:#fca5a5; }
-  .quick { height:380px; display:flex; flex-direction:column; justify-content:center; gap:14px; padding:24px 28px;
-           border-radius:var(--radius); border:1.5px dashed var(--field); background:#f8fafc; }
-  .quick h3 { margin:0; font-size:17px; font-weight:800; }
-  .quick p { margin:0; color:var(--muted); font-size:14px; }
-  .steps { list-style:none; margin:6px 0 0; padding:0; display:flex; flex-direction:column; gap:12px; }
-  .steps li { display:flex; align-items:flex-start; gap:12px; }
-  .steps .n { flex:none; width:28px; height:28px; border-radius:50%; display:grid; place-items:center; font-weight:800; font-size:14px;
-              background:var(--accent-soft); color:var(--accent); border:1px solid #bfdbfe; }
-  .steps b { display:block; font-size:15px; }
-  .steps span { color:var(--muted); font-size:13.5px; }
   .ghost { display:inline-flex; align-items:center; gap:6px; height:32px; padding:0 12px; border:1px solid var(--field); background:#fff;
            border-radius:9px; font:inherit; font-size:13px; font-weight:700; color:var(--body); cursor:pointer; }
   .ghost:hover:not(:disabled) { border-color:#94a3b8; color:var(--ink); background:#f8fafc; }
@@ -701,12 +802,12 @@ PAGE = r"""<!DOCTYPE html>
         <span class="text"><b>Record</b><small>Save the camera video, the overlay video and a CSV log</small></span></label>
       <label class="switch" data-for="live"><input type="checkbox" id="dryrun"><span class="track"></span>
         <span class="text"><b>Dry run</b><small>Camera and vision only &mdash; the car never moves</small></span></label>
-      <label class="switch" data-for="live sim"><input type="checkbox" id="window" checked><span class="track"></span>
-        <span class="text"><b>Show the video window</b><small>Watch the car's view while it drives</small></span></label>
+      <label class="switch" data-for="live sim"><input type="checkbox" id="window"><span class="track"></span>
+        <span class="text"><b>Also open a video window</b><small id="windowhint">The camera is shown on this page; a window also takes Esc / Q / Space</small></span></label>
       <label class="switch" data-for="sim"><input type="checkbox" id="manual"><span class="track"></span>
         <span class="text"><b>Manual keyboard driving</b><small>Steer yourself with WASD or the arrow keys</small></span></label>
-      <label class="switch" data-for="video"><input type="checkbox" id="overlay" checked><span class="track"></span>
-        <span class="text"><b>Show the overlay window</b><small>Lane line and wheel / speed on the video</small></span></label>
+      <label class="switch" data-for="video"><input type="checkbox" id="overlay"><span class="track"></span>
+        <span class="text"><b>Also open the overlay window</b><small>The replay already plays on this page</small></span></label>
     </div>
 
     <div class="formerror" id="formerror" hidden><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5M12 16.2v.3"/></svg><span id="formerrortext"></span></div>
@@ -721,16 +822,28 @@ PAGE = r"""<!DOCTYPE html>
     </details>
     <div class="note" data-for="live"><svg class="i" viewBox="0 0 24 24"><path d="M12 3.5 2.5 20h19z"/><path d="M12 10v4.5M12 17.3v.2"/></svg>
       <div>Live Race drives the real car over its Wi-Fi. Keep <b>EMERGENCY STOP</b> within reach &mdash; or press <kbd>Esc</kbd> on this page,
-      or <kbd>Esc</kbd> / <kbd>Q</kbd> / <kbd>Space</kbd> in the video window.</div></div>
+      or <kbd>Esc</kbd> / <kbd>Q</kbd> / <kbd>Space</kbd> in the video window if one is open.</div></div>
   </section>
 
   <section class="right">
     <div class="card">
-      <div class="card-title"><h2>Console</h2><span class="meta" id="runmeta"></span><span class="sp"></span>
-        <button class="ghost" id="clear"><svg class="i" viewBox="0 0 24 24"><path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5"/></svg>Clear</button></div>
-      <div class="quick" id="quick">
-        <h3 id="quicktitle">Quick start</h3>
-        <ol class="steps" id="quicksteps"></ol>
+      <div class="card-title">
+        <div class="viewtabs" role="tablist" aria-label="Live View or Console">
+          <button id="tabview" class="on" role="tab" aria-selected="true"><svg class="i" viewBox="0 0 24 24"><rect x="2.5" y="6" width="13.5" height="12" rx="2"/><path d="M16 10.5l5.5-3v9l-5.5-3z"/></svg>Live View</button>
+          <button id="tablog" role="tab" aria-selected="false"><svg class="i" viewBox="0 0 24 24"><path d="M4.5 17l5.5-5-5.5-5M12.5 18.5h7"/></svg>Console<span class="alert" id="logalert" hidden></span></button>
+        </div>
+        <span class="badge" id="badge" role="status"><span class="dot"></span><span id="badgetext">Idle</span></span>
+        <span class="sp"></span><span class="meta" id="runmeta"></span>
+        <button class="ghost" id="clear" hidden><svg class="i" viewBox="0 0 24 24"><path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5"/></svg>Clear</button>
+      </div>
+      <div class="view" id="view">
+        <img id="viewimg" alt="The car's camera with the vision and planner overlay" hidden>
+        <div class="ph" id="ph">
+          <svg class="i cam" viewBox="0 0 24 24"><rect x="2.5" y="6" width="13.5" height="12" rx="2"/><path d="M16 10.5l5.5-3v9l-5.5-3z"/></svg>
+          <h3 id="phtitle"></h3><p id="phsub">Quick start</p><ol class="steps" id="quicksteps"></ol>
+        </div>
+        <div class="corner" id="corner" hidden></div>
+        <div class="exitnote" id="exitnote" hidden><span id="exittext"></span><button class="ghost" id="showlog">Open Console</button></div>
       </div>
       <pre class="console" id="console" hidden></pre>
     </div>
@@ -745,11 +858,15 @@ PAGE = r"""<!DOCTYPE html>
 const TOKEN = __TOKEN__;
 const $ = id => document.getElementById(id);
 const FOLDER = '<svg class="i" viewBox="0 0 24 24"><path d="M3 7.5A2 2 0 0 1 5 5.5h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
-const DEFAULTS = {
-  live:  {line:"black", duration:"60", record:true,  throttle:"0x95", dryrun:false, window:true},
-  sim:   {line:"auto",  duration:"60", record:false, manual:false, window:true},
-  video: {line:"auto",  duration:"",   record:false, overlay:true},
+const DEFAULTS = {          // the camera is shown on the page: a separate window is opt-in
+  live:  {line:"black", duration:"60", record:true,  throttle:"0x95", dryrun:false, window:false},
+  sim:   {line:"auto",  duration:"60", record:false, manual:false, window:false},
+  video: {line:"auto",  duration:"",   record:false, overlay:false},
 };
+const WAITING = {live: "Connecting to the car's camera\u2026", sim: "Starting the simulator\u2026", video: "Opening the video\u2026"};
+const IDLE_TITLE = {live: "Press Start Live Race to view the car's camera", sim: "Press Run Simulator to watch the car's camera",
+                    video: "Press Play Video to replay it here"};
+const BADGE = {live: ["Live", "live"], dry: ["Dry run", "dry"], sim: ["Simulator", "sim"], video: ["Replay", "video"]};
 const QUICK = {
   live: ["Get ready for a live race", [
     ["Connect to the car's Wi-Fi", "Join the car's network on this computer."],
@@ -758,13 +875,14 @@ const QUICK = {
   sim: ["Try the simulator", [
     ["Pick a track", "Primary, or Unseen to test on a layout the car has never seen."],
     ["Choose how to drive", "Autonomous by default, or switch on Manual keyboard driving."],
-    ["Click Run Simulator", "A window shows the car's camera with the overlay."]]],
+    ["Click Run Simulator", "The car's camera with the overlay appears here."]]],
   video: ["Replay a recorded drive", [
     ["Pick a video", "A starter clip, or the camera video of an earlier run."],
-    ["Keep the overlay window on", "It draws the detected lane line and the wheel / speed."],
-    ["Click Play Video", "Leave Duration empty to play the whole video."]]],
+    ["Choose how long", "Leave Duration empty to play the whole video."],
+    ["Click Play Video", "It plays here with the detected lane line and the wheel / speed."]]],
 };
 let mode = "live", next = 0, state = "idle", lastState = "", startedAt = null, runTotal = null, previewOk = false;
+let tab = "view", view = {}, streaming = false, exitCode = null;
 
 async function api(path, body) {
   const opt = {headers: {"X-Launcher-Token": TOKEN}};
@@ -799,12 +917,13 @@ function setMode(m) {
   $("line").value = d.line; $("duration").value = d.duration; $("record").checked = d.record;
   if ("throttle" in d) { $("throttle").value = d.throttle; $("throttlecustom").hidden = true; }
   if ("dryrun" in d) $("dryrun").checked = d.dryrun;
+  windowBefore = null;                            // each mode starts from its own defaults
   if ("window" in d) $("window").checked = d.window;
   if ("manual" in d) $("manual").checked = d.manual;
+  manualNeedsWindow();
   if ("overlay" in d) $("overlay").checked = d.overlay;
   $("duration").placeholder = m === "video" ? "Whole video" : "60";
-  const [title, steps] = QUICK[m];
-  $("quicktitle").textContent = title;
+  const [, steps] = QUICK[m];
   $("quicksteps").replaceChildren(...steps.map(([head, text], i) => {
     const li = document.createElement("li");
     li.innerHTML = '<span class="n"></span><div><b></b><span></span></div>';
@@ -848,8 +967,51 @@ function render() {
   $("start").classList.toggle("live", mode === "live" && !$("dryrun").checked);
   $("start").disabled = state !== "idle" || !previewOk;
   $("stop").disabled = state === "idle";
-  const empty = $("console").childNodes.length === 0 && state === "idle";
-  $("quick").hidden = !empty; $("console").hidden = empty;
+  renderView();
+}
+
+// manual driving reads the keys in the simulator's own window: that window stays on
+let windowBefore = null;
+function manualNeedsWindow() {
+  const manual = mode === "sim" && $("manual").checked;
+  if (manual && windowBefore === null) { windowBefore = $("window").checked; $("window").checked = true; }
+  if (!manual && windowBefore !== null) { $("window").checked = windowBefore; windowBefore = null; }
+  $("window").disabled = manual;
+  $("windowhint").textContent = manual ? "Needed for manual driving: the window reads the keys"
+    : "The camera is shown on this page; a window also takes Esc / Q / Space";
+}
+
+function showTab(t) {
+  tab = t;
+  for (const [id, name] of [["tabview", "view"], ["tablog", "log"]]) {
+    $(id).classList.toggle("on", t === name); $(id).setAttribute("aria-selected", t === name);
+  }
+  $("view").hidden = t !== "view"; $("console").hidden = t !== "log"; $("clear").hidden = t !== "log";
+  if (t === "log") { $("logalert").hidden = true; $("console").scrollTop = $("console").scrollHeight; }
+}
+
+function pictureUrl(kind) {
+  return "/api/" + kind + "?token=" + encodeURIComponent(TOKEN) + "&n=" + Date.now();
+}
+
+function renderView() {
+  const running = state !== "idle", run = view.mode || mode;
+  const [label, kind] = !running ? ["Idle", ""] : BADGE[run === "live" && view.dry_run ? "dry" : run];
+  let text = state === "stopping" ? "Stopping\u2026" : label;
+  if (running && view.live && view.fps) text += " \u00b7 " + Math.round(view.fps) + " fps";
+  if (running && view.live && view.detection != null) text += " \u00b7 lane " + view.detection + "%";
+  $("badge").className = "badge " + kind + (running && view.live ? " on" : "");
+  $("badgetext").textContent = text;
+  const img = $("viewimg"), has = !!view.has_frame;
+  if (running && has && !streaming) { img.src = pictureUrl("stream"); streaming = true; img.classList.remove("last"); }
+  img.hidden = !has;
+  $("ph").hidden = has;
+  $("phtitle").textContent = running ? WAITING[run] : IDLE_TITLE[mode];
+  $("phsub").hidden = $("quicksteps").hidden = running;
+  $("corner").hidden = running || !has;
+  $("corner").textContent = "Last frame \u00b7 " + ({live: "live run", sim: "simulator", video: "replay"}[run] || "run");
+  $("exitnote").hidden = running || !exitCode;
+  $("exittext").textContent = "main.py exited with code " + exitCode + ".";
 }
 
 function addLines(lines) {
@@ -859,7 +1021,7 @@ function addLines(lines) {
   for (const line of lines) {
     const div = document.createElement("div");
     if (line.startsWith("[launcher]") || line.startsWith("$ ")) div.className = "sys";
-    else if (/Traceback|Error|error:|WARNING/.test(line)) div.className = "err";
+    else if (/Traceback|Error|error:|WARNING/.test(line)) { div.className = "err"; if (tab !== "log") $("logalert").hidden = false; }
     div.textContent = line;
     box.appendChild(div);
   }
@@ -871,7 +1033,13 @@ function addLines(lines) {
 async function poll() {
   try {
     const s = await api("/api/status?since=" + next);
-    next = s.next; state = s.state; startedAt = s.state === "idle" ? null : s.started;
+    next = s.next; state = s.state; startedAt = s.state === "idle" ? null : s.started; view = s.view || {};
+    exitCode = s.state === "idle" ? s.exit_code : null;
+    if (state === "idle" && streaming) {          // the run is over: keep its last frame, still
+      streaming = false;
+      if (view.has_frame) { $("viewimg").src = pictureUrl("frame"); $("viewimg").classList.add("last"); }
+    }
+    if (exitCode && tab !== "log") $("logalert").hidden = false;
     addLines(s.lines);
     $("runmeta").textContent = s.state !== "idle" ? "pid " + s.pid
       : (s.exit_code !== null ? "last run exited with code " + s.exit_code : "");
@@ -887,7 +1055,8 @@ async function start() {
       !confirm("Start a LIVE race? The real car will drive (max throttle " + (o.max_throttle || "default") + ").")) return;
   try {
     await api("/api/start", o);
-    state = "running"; startedAt = Date.now() / 1000;
+    state = "running"; startedAt = Date.now() / 1000; exitCode = null; streaming = false;
+    view = {mode: o.mode, dry_run: o.mode === "live" && o.dry_run};     // until the next status: no old frame
     runTotal = o.duration ? Number(o.duration) : (o.mode === "video" ? null : 60);
     render();
   } catch (e) { alert("Could not start: " + e.message); }
@@ -958,9 +1127,13 @@ document.querySelectorAll("input, select").forEach(el => { el.addEventListener("
 $("start").onclick = start;
 $("stop").onclick = emergencyStop;
 $("clear").onclick = () => { $("console").replaceChildren(); render(); };
+$("tabview").onclick = () => showTab("view");
+$("tablog").onclick = () => showTab("log");
+$("showlog").onclick = () => showTab("log");
+$("manual").addEventListener("change", manualNeedsWindow);
 $("openroot").onclick = () => api("/api/open", {name: ""}).catch(e => alert(e.message));
 document.addEventListener("keydown", e => { if (e.key === "Escape") emergencyStop(); });
-setMode("live"); loadVideos().then(preview); loadRecordings(); poll();
+setMode("live"); showTab("view"); loadVideos().then(preview); loadRecordings(); poll();
 setInterval(render, 1000);
 setInterval(loadRecordings, 15000);
 </script>
