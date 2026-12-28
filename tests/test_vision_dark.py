@@ -2,6 +2,7 @@
 
 import math
 import time
+from dataclasses import replace
 
 import cv2
 import numpy as np
@@ -384,6 +385,45 @@ def test_the_long_dashes_of_the_narrow_white_mat_are_dashes():
     for _ in range(6):
         est = det.detect(frame)
     assert est.source == "dashes" and est.n_dashes >= 3 and est.dashes_m[:, 0].min() < 0.15
+
+
+def test_an_oversize_dash_counts_where_it_continues_the_line():
+    """Run B3-ccw (2026-12-28) at 5.2 s (640x360 still), in the tight left-hand bend of the 60 x 160 cm mat: the
+    second dash is 10-11 cm long.  Dropped as too long, one dash was left, no line, and the wheel eased
+    towards straight in mid-corner."""
+    frame = cv2.imread("tests/data/white_mat_oversize_dash.png")
+    for longest, found in ((0.0, False), (0.11, True)):
+        cfg = config()
+        cfg.vision.dark.long_dash_max_real_m = longest
+        det = LaneDetector(cfg.vision, cfg.camera)
+        for _ in range(6):
+            est = det.detect(frame)
+        assert (est.source == "dashes") == found
+    assert np.hypot(*(est.dashes_m - (0.16, -0.10)).T).min() < 0.02
+
+
+def test_an_oversize_dash_alone_is_no_line_and_no_single_find():
+    """It may be a piece of a border: not the start of a line, nor told to the planner as a dash."""
+    det, frame = detector(), cv2.imread("tests/data/white_mat_oversize_dash.png")
+    for _ in range(6):
+        det.detect(frame)
+    dark = det._dark
+    assert dark._over and not dark._long                # on the line: known to belong to it
+    dark._last_dash_curve = dark._last_dash_curve + (0.0, 0.2)      # ... which now runs somewhere else
+    dashes = dark._find_dashes(dark.last_white, dark.last_mask)
+    assert dark._long == dark._over != set()
+    assert dark._best_chain([q for q in dashes if id(q) in dark._long], 0.0)[0] == []
+
+
+def test_a_chain_cut_to_one_dash_does_not_freeze_the_picture():
+    """The first two dashes further apart than the fit reaches: the cut left one, reading the second raised an
+    error, and the car was shown the same old dashes for 0.2 s in the bend (replay of run B4-ccw, 36.6 s)."""
+    det, frame = detector(), cv2.imread("tests/data/white_mat_long_dashes.png")
+    for _ in range(6):
+        assert det.detect(frame) is not None
+    det._dark.cfg = replace(det._dark.cfg, fit_max_reach_m=0.01)
+    est = det.detect(frame)
+    assert est.valid and est.source == "hold"           # (a normal short loss, not a crashed frame)
 
 
 @pytest.mark.parametrize("name,near", [("white_mat_far_border.png", 2), ("white_mat_far_border_only.png", 0)])

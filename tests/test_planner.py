@@ -375,6 +375,26 @@ def test_the_known_line_shifted_as_a_whole_is_still_the_known_line():
     assert not shifted(np.array([0.0, 0.09])).seen                            # the next lane over: no
 
 
+def test_a_dash_hidden_so_far_in_front_of_known_ones_keeps_the_line():
+    """The start mark hid a dash until the car was close: the chain now begins with a new dash, but its
+    others are the known ones (run 2026-12-28 19:28 refused it as another line and stood for 1.3 s)."""
+    def second(first, now):
+        m = LocalMap(PlannerConfig(), CAR)
+        m.update(first, np.zeros((0, 2)), 0.0, DT)
+        m.update(now, np.zeros((0, 2)), 0.0, DT)
+        return m
+    line = np.array([[0.0, 0.0], [0.24, 0.0], [0.31, 0.0], [0.38, 0.0]])       # hidden: 7-17 cm
+    m = second(line, np.vstack([[[0.15, 0.0]], line[1:]]))
+    assert m.seen
+    assert m.to_car(m.path)[:, 0] == pytest.approx(np.array([0.0, 0.15, 0.24, 0.31, 0.38]) + CAR_LENS[0], abs=0.003)
+    aside = np.array([[0.15, 0.05], [0.24, 0.0], [0.31, 0.0], [0.38, 0.0]])    # not on the way there: no
+    assert not second(line, aside).seen
+    whole = row(0.0, 0.4, 0.0, 0.07)                                           # no gap where one was hidden: no
+    assert not second(whole, np.vstack([[[0.105, 0.0]], whole[2:]])).seen
+    across = np.array([[0.24, -0.14], [0.24, -0.07], [0.24, 0.0], [0.24, 0.07]])   # crosses it: one dash in common
+    assert not second(line, across).seen
+
+
 def test_reset_forgets_the_map():
     _, ctl = settle(estimate(corner(0.10, 1)))
     ctl.reset()

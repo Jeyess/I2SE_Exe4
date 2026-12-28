@@ -1,0 +1,1 @@
+{"car": {"decoder_threads": 1}, "planner": {"response_delay_s": 0.20}, "controller": {"transition_speed": 73.0, "mat_entry_speed": 68.0}}

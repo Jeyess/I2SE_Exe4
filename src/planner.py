@@ -186,6 +186,8 @@ class LocalMap:
             same = gap[np.arange(len(seen)), near] < c.match_m
             now[same] += c.map_keep * (self.path[near[same]] - now[same])
             self.path = np.vstack([self.path[:j], now])
+        elif (j := self._known_from(now, gap)) is not None:   # a dash hidden so far, in front of known ones
+            self.path = np.vstack([self.path[:j], now])
         elif gap[0, -1] < 2.5 * c.dash_gap_m or self._goes_on(now):   # first dash follows the last known one
             self.path = np.vstack([self.path, now])
         elif self.lost_s > c.relock_s:                        # really lost: start again
@@ -194,6 +196,27 @@ class LocalMap:
         else:                                                 # another line
             return False
         return True
+
+    def _known_from(self, now: np.ndarray, gap: np.ndarray) -> Optional[int]:
+        """The nearest dashes of the chain are new but at least two of the next ones are known, in order, and
+        the new ones fill a gap before them: how many known dashes come before that gap, or None.  The start
+        mark of the white mat hid a dash until the car was 15 cm from it; the chain that now began with it was
+        refused as another line, although its other four dashes were the known ones, and the car stood on a
+        clear straight (run 2026-12-28 19:28, 22.4 s).  Taking new dashes anywhere else too cost simulated laps clearance."""
+        c, near = self.c, gap.argmin(1)
+        same = np.flatnonzero(gap[np.arange(len(now)), near] < c.match_m)
+        if len(same) < 2 or (np.diff(near[same]) <= 0).any():  # (a line that crosses it shares one dash only)
+            return None
+        s, j = int(same[0]), int(near[same[0]])
+        if j == 0:
+            return None
+        d = self.path[j] - self.path[j - 1]
+        wide = float(np.hypot(*d))
+        d = d / max(wide, 1e-6)
+        along, off = (now[:s] - self.path[j - 1]) @ d, (now[:s] - self.path[j - 1]) @ np.array([-d[1], d[0]])
+        hidden = (wide > 1.6 * c.dash_gap_m and np.abs(off).max() < 0.5 * c.match_m
+                  and along.min() > 0.5 * c.dash_gap_m and along.max() < wide - 0.5 * c.dash_gap_m)
+        return j if hidden else None
 
     def _goes_on(self, now: np.ndarray) -> bool:
         """The first two of these dashes lie on the known line's continuation (where line() extends it): a

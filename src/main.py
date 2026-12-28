@@ -238,6 +238,8 @@ def run_live(args, cfg: Config) -> int:
     source = args.camera if args.camera is not None else None
     if args.max_throttle is not None:
         cfg.car.throttle_cap = args.max_throttle
+    if args.decoder_threads is not None:
+        cfg.car.decoder_threads = args.decoder_threads
     car = RealCarInterface(cfg.car, video_source=source, dry_run=args.dry_run)
     cfg.controller.full_lock_curvature = cfg.car.full_lock_curvature
     cfg.controller.speed_cap = min(cfg.controller.speed_cap, car.protocol.throttle_cap_as_speed())
@@ -257,6 +259,9 @@ def run_live(args, cfg: Config) -> int:
     no_frame_since: Optional[float] = None
     print(f"[live] connected to {car.video_source!r} @ {car.fps:.1f} FPS -- racing for {duration:.0f}s. "
           f"ESC/q/SPACE = emergency stop.")
+    if source is None:
+        print(f"[live] video decoder threads: {cfg.car.decoder_threads or 'OpenCV default'}, "
+              f"planned response delay {cfg.planner.response_delay_s:.2f} s")
     if args.dry_run:
         print("[live] DRY RUN: no UDP packets are sent. Wheel/Speed are only what the car WOULD get.")
     else:
@@ -344,6 +349,13 @@ def throttle_byte(text: str) -> int:
     return value
 
 
+def thread_count(text: str) -> int:
+    """Whole number of decoder threads, 0 or more."""
+    if not text.isdigit():
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of threads (0 or more)")
+    return int(text)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="The Amazing Race - autonomous mini RC car")
     ap.add_argument("--mode", choices=["sim", "video", "live"], default="sim")
@@ -363,6 +375,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-throttle", type=throttle_byte, default=None, metavar="BYTE",
                     help="live mode: highest throttle byte ever sent, e.g. 0x8E (gentle); it only lowers the speed, "
                          "the normal top speed is ControllerConfig.max_speed")
+    ap.add_argument("--decoder-threads", type=thread_count, default=None, metavar="N",
+                    help="live mode: threads of the RTSP video decoder; 1 (default) = lowest delay, "
+                         "0 = OpenCV's own default")
     ap.add_argument("--tag", default=None, metavar="LABEL",
                     help="--record: added to the folder name, e.g. --tag pink-v2 -> "
                          "recordings/2026-12-23_12-39_live_pink-v2_0x96")
@@ -375,8 +390,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
-    if args.mode != "live" and (args.dry_run or args.max_throttle is not None):
-        ap.error("--dry-run and --max-throttle only apply to --mode live")
+    if args.mode != "live" and (args.dry_run or args.max_throttle is not None or args.decoder_threads is not None):
+        ap.error("--dry-run, --max-throttle and --decoder-threads only apply to --mode live")
     cfg = load_config(args.config)
     if args.line_color:
         cfg.vision.line_color = args.line_color

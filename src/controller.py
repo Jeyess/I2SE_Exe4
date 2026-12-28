@@ -446,6 +446,13 @@ class AutonomousController:
         self.speed = clamp(speed, 0.0, min(c.speed_cap, 100.0))
 
 
+def open_rtsp(url: str, decoder_threads: int = 0):
+    """RTSP capture; ``decoder_threads`` 0 = OpenCV's default (see ``CarConfig.decoder_threads``)."""
+    if decoder_threads <= 0:
+        return cv2.VideoCapture(url)
+    return cv2.VideoCapture(url, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, int(decoder_threads)])
+
+
 # =============================================================================
 # Car interfaces
 # =============================================================================
@@ -593,7 +600,7 @@ class RealCarInterface(BaseCarInterface):
     def __init__(self, cfg: Optional[CarConfig] = None,
                  video_source: Optional[Union[str, int]] = None,
                  sock: Optional[socket.socket] = None,
-                 capture_factory=cv2.VideoCapture, dry_run: bool = False):
+                 capture_factory=None, dry_run: bool = False):
         self.cfg = cfg or CarConfig()
         self.dry_run = dry_run
         self._is_rtsp = video_source is None
@@ -601,6 +608,9 @@ class RealCarInterface(BaseCarInterface):
         self.video_source = self.cfg.rtsp_url if video_source is None else video_source
         self._sock = sock
         self._own_sock = sock is None
+        if capture_factory is None:         # a webcam has no decoder to set up
+            capture_factory = ((lambda url: open_rtsp(url, self.cfg.decoder_threads)) if self._is_rtsp
+                               else cv2.VideoCapture)
         self._capture_factory = capture_factory
         self.cap = None
         self._lock = threading.Lock()

@@ -60,6 +60,15 @@ class DarkLineConfig:
                                           # the narrow white mat's dashes are 7-9 cm (run 2026-12-23 17:48 dropped
                                           # them at 7 cm and drove half the run blind; 9 cm: 80 % seen, 10 cm: 81 %,
                                           # but more lost laps in the understeering simulation), border scraps >= 11.6 cm
+    long_dash_max_real_m: float = 0.11    # a dash up to this long counts where it continues the known line only: on
+                                          # the line tracked in the last frames, or end to end with a dash of the
+                                          # chain (the 60 x 160 cm mat has one of 10-11 cm in its tight left-hand
+                                          # bend; without it the wheel went straight there, runs 2026-12-28).
+                                          # As dash_max_real_m, for every dash, simulated cars left the lane.
+                                          # 0 = off
+    long_dash_gap_m: float = 0.045        # ... its nearer end at most this far from the end of its neighbour,
+    long_dash_track_m: float = 0.045      # ... or its centre this near the tracked line (simple model, ~2 cm real)
+    long_dash_turn_deg: float = 40.0      # ... lying along the way there
     dash_max_thickness_m: float = 0.045
     dash_min_aspect: float = 1.0          # hand-drawn dashes are nearly square
     dash_min_fill: float = 0.45
@@ -599,6 +608,10 @@ class CarConfig:
     heartbeat_hz: float = 20.0
     stop_repeats: int = 10
     command_timeout_s: float = 0.4       # no new command for this long -> heartbeat sends stop
+    decoder_threads: int = 1             # RTSP video decoder; 0 = OpenCV's default (one per core), whose frame
+                                         # threading held back 9 frames (0.35 s) of a 25 FPS H.264 stream on a
+                                         # 10-core Mac.  CLI: --decoder-threads.  planner.response_delay_s
+                                         # (0.44 s) was measured with 0: change the two together
     stream_fps: float = 25.0             # measured RTSP rate (the stream itself wrongly reports 30)
     fallback_fps: float = 25.0           # webcam only: used when it does not report FPS
 

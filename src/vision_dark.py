@@ -44,6 +44,9 @@ class DarkDashDetector(LaneDetector):
         self._chain: List[_Dash] = []
         self._hidden: Set[int] = set()
         self._real: Dict[int, Tuple[float, float]] = {}   # dash centres in true metres, by id
+        self._long: Set[int] = set()                      # oversize dashes (ids), not yet known to be on the line
+        self._over: Set[int] = set()                      # ... and all oversize ones
+        self._over_at: List[Tuple[float, float]] = []     # their centres (simple model), this frame
         self._pending = 0            # consecutive frames with a chain outside the gate
         self._around = np.ones((d.ink_local_px, d.ink_local_px), np.uint8)   # neighbourhood of an ink pixel
         self._glare = np.ones((d.glare_px, d.glare_px), np.uint8)
@@ -63,7 +66,8 @@ class DarkDashDetector(LaneDetector):
         near = None if self.last_mask is None else self.last_mask[-self.cam.h // 5:]
         # the chain; without one, single dashes still tell the planner where it is
         use = self._chain if est.source == "dashes" else \
-            sorted((q for q in self.last_dashes if id(q) not in self._hidden), key=lambda q: float(np.hypot(*q.center)))
+            sorted((q for q in self.last_dashes if id(q) not in self._hidden | self._long),
+                   key=lambda q: float(np.hypot(*q.center)))
         seen = np.zeros((0, 2))
         if len(use):
             f, lat = np.array([q.center for q in use]).T
@@ -212,6 +216,7 @@ class DarkDashDetector(LaneDetector):
         """Drops blobs too small or too thin for a dash at their distance (scraps of border
         lines that glare has cut into pieces)."""
         out = []
+        self._over_at = []
         per_px = 1.0 / (self.cam.fx * self.cam.fy * self.cam.cam_h)      # ground area of a pixel / f^3
         for q in super()._find_dashes(ink & ~self._signs(per_px), mat):
             cut = q.y_bottom >= self.cam.h - 2                           # partly below the image
@@ -221,6 +226,10 @@ class DarkDashDetector(LaneDetector):
                 out.append(q)
         self._hidden = self._behind_borders(out, ink) if out else set()
         self._real = {}
+        self._over = {id(q) for q in out if any(math.hypot(q.center[0] - f, q.center[1] - l) < 1e-3
+                                                for f, l in self._over_at)}
+        tracking = self._last_dash_curve is not None and self._dash_miss < self.d.gate_confirm_frames
+        self._long = {id(q) for q in out if id(q) in self._over and not (tracking and self._on_track(q))}
         if out:
             f, lat = np.array([q.center for q in out]).T
             u, v = self.cam.project_ground(f, -lat)
@@ -271,7 +280,35 @@ class DarkDashDetector(LaneDetector):
         if len(g) < 3:
             return False
         (_, _), (a, b), _ = cv2.minAreaRect(g.astype(np.float32))
-        return max(a, b) <= self.d.dash_max_real_m
+        length = max(a, b)
+        if self.d.dash_max_real_m < length <= self.d.long_dash_max_real_m:
+            rows = ys - self.y0
+            self._over_at.append((float(self.g_f[rows, xs].mean()), float(self.g_lat[rows, xs].mean())))
+        return length <= max(self.d.dash_max_real_m, self.d.long_dash_max_real_m)
+
+    def _on_track(self, q: _Dash) -> bool:
+        """An oversize dash lying along the line tracked in the last frames."""
+        c = self._last_dash_curve
+        i = int(np.hypot(c[:, 0] - q.center[0], c[:, 1] - q.center[1]).argmin())
+        if math.hypot(c[i, 0] - q.center[0], c[i, 1] - q.center[1]) > self.d.long_dash_track_m:
+            return False
+        way = _unit(c[min(i + 2, len(c) - 1)] - c[max(i - 2, 0)])
+        return abs(float(way @ q.direction)) >= math.cos(math.radians(self.d.long_dash_turn_deg))
+
+    def _end_to_end(self, a: _Dash, b: _Dash) -> bool:
+        """``b`` goes on where ``a`` ends: a small gap in true metres, both lying along the way across."""
+        ends = np.array([a.near_pt, a.far_pt, b.near_pt, b.far_pt])
+        g, l, ok = self.lens.pixel_to_ground(*self.cam.project_ground(ends[:, 0], -ends[:, 1]))
+        if not np.all(ok):
+            return False
+        p = np.stack([g, -np.asarray(l)], 1)
+        gap = np.hypot(*(p[:2, None] - p[None, 2:]).transpose(2, 0, 1))
+        i, j = np.unravel_index(int(gap.argmin()), gap.shape)
+        if gap[i, j] > self.d.long_dash_gap_m:
+            return False
+        way = _unit((p[2] + p[3]) / 2 - (p[0] + p[1]) / 2)
+        least = math.cos(math.radians(self.d.long_dash_turn_deg))
+        return all(abs(float(_unit(p[k + 1] - p[k]) @ way)) >= least for k in (0, 2))
 
     def _line_piece(self, xs: np.ndarray, ys: np.ndarray) -> bool:
         """A thin, nearly level blob whose ends both run on as a fainter dark line: a piece of a far
@@ -306,6 +343,8 @@ class DarkDashDetector(LaneDetector):
         d = self.d
         if gap < d.link_min_m:
             return False
+        if id(a) in self._over or id(b) in self._over:
+            return self._end_to_end(a, b)
         if gap <= d.link_max_m:
             return True
         ra, rb = self._real.get(id(a)), self._real.get(id(b))
@@ -401,6 +440,8 @@ class DarkDashDetector(LaneDetector):
             dist_a = float(np.hypot(*a.center))
             if dist_a > d.start_max_dist_m:
                 break
+            if id(a) in self._long:
+                continue                                      # (never the start of a line)
             if id(a) in self._hidden and not (tracking and off_track[id(a)] < 0.5 * d.gate_m):
                 continue
             for b in order[i + 1:]:
@@ -408,6 +449,8 @@ class DarkDashDetector(LaneDetector):
                 if not self._linked(a, b, gap):
                     continue
                 chain = self._fit_part(self._grow(a, b, order, off_track))
+                if len(chain) < 2:                            # (cut down to one dash: no line)
+                    continue
                 # many dashes, starting close to the car, continuing the recent line
                 score = min(len(chain), 5) - 6.0 * dist_a
                 if tracking:

@@ -16,7 +16,7 @@ import pytest
 
 import src.controller as controller
 import src.main as app
-from src.config import CarConfig
+from src.config import CarConfig, load_config
 from src.controller import CarProtocol, RealCarInterface, SimCarInterface
 
 NEUTRAL = (0x80, 0x80)
@@ -204,3 +204,64 @@ def test_live_recording_is_25_fps_although_stream_reports_30(monkeypatch, tmp_pa
 def test_webcam_keeps_its_reported_fps(road):
     with RealCarInterface(video_source=0, sock=FakeSocket(), capture_factory=camera(road)) as car:
         assert car.fps == 30.0
+
+
+# ------------------------------------------------------------------ RTSP decoder threads
+def opened(monkeypatch, **kwargs):
+    """Arguments the default capture is opened with."""
+    calls = []
+    monkeypatch.setattr(controller.cv2, "VideoCapture", lambda *a: calls.append(a) or camera(None)(a[0]))
+    car = RealCarInterface(sock=FakeSocket(), **kwargs)
+    car._capture_factory(car.video_source)
+    return calls
+
+
+def test_rtsp_opens_with_one_decoder_thread_or_the_old_default(monkeypatch):
+    url = CarConfig().rtsp_url
+    one = [(url, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])]
+    assert opened(monkeypatch) == one
+    assert opened(monkeypatch, cfg=CarConfig(decoder_threads=0)) == [(url,)]
+    assert opened(monkeypatch, video_source=0) == [(0,)]                 # webcam: untouched
+
+
+def test_decoder_really_runs_with_one_thread(tmp_path, road):
+    path = str(tmp_path / "clip.mp4")
+    out = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), 25.0, road.shape[1::-1])
+    for _ in range(5):
+        out.write(road)
+    out.release()
+    cap = controller.open_rtsp(path, 1)
+    try:
+        assert cap.isOpened() and cap.get(cv2.CAP_PROP_N_THREADS) == 1
+        assert cap.read()[1].shape == road.shape
+    finally:
+        cap.release()
+
+
+@pytest.mark.parametrize("flags, threads", [([], 1), (["--decoder-threads", "0"], 0), (["--decoder-threads", "2"], 2)])
+def test_decoder_threads_flag(monkeypatch, flags, threads):
+    seen = []
+
+    class NoCar(RealCarInterface):
+        def connect(self):
+            seen.append(self.cfg.decoder_threads)
+            raise ConnectionError("no car in this test")
+
+    monkeypatch.setattr(app, "RealCarInterface", NoCar)
+    assert app.main(["--mode", "live", "--dry-run", *flags]) == 2
+    assert seen == [threads]
+
+
+def test_decoder_threads_is_live_only():
+    with pytest.raises(SystemExit):
+        app.main(["--mode", "sim", "--decoder-threads", "1"])
+    with pytest.raises(SystemExit):
+        app.main(["--mode", "live", "--decoder-threads", "-1"])
+
+
+@pytest.mark.parametrize("name, entry, leaving", [("exp_delay.json", 68.0, 68.0), ("exp_fast.json", 73.0, 73.0),
+                                                  ("exp_exit73.json", 68.0, 73.0)])
+def test_experiment_configs(name, entry, leaving):
+    cfg = load_config(os.path.join(os.path.dirname(app.__file__), "..", name))
+    assert cfg.car.decoder_threads == 1 and cfg.planner.response_delay_s < 0.44
+    assert (cfg.controller.mat_entry_speed, cfg.controller.transition_speed) == (entry, leaving)
