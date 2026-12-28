@@ -33,7 +33,7 @@ Pieces of the far border are no dashes either: seen from 4 cm up, the far outer 
 
 ### Car size, borders and dash scraps
 
-On the mats (black dashes, both white and pink) `src/planner.py` steers the whole car body (4.2 x 6.8 cm, turning about its rear axle 4.8 cm behind the camera), not just the camera. It remembers the dashes, border lines and mat edge around the car, tries several hundred short paths after the 0.44 s response delay, and takes the one that keeps the body away from the borders. Border points within 2.5 cm of the dashes it has seen are scraps of thick dashes, not a border, unless a border runs on from them across the lane (`planner.border_off_line_m`): on the narrow white mat such scraps "touched" the body and the car crawled at 50 % on straights (run 2026-12-23 17:48). Dashes that lie further on along the known line's own continuation (two of them, within 2 cm) still continue it after a gap of unseen dashes; before, 14 cm unseen made them "another line" for 2 s. Three dashes in a row straight on along the known line's own direction also continue it, even where the bend of its last few centimetres would carry the continuation away (just out of a corner), and the one-dash-at-a-time detector mode may take such a row past a gap too: on the white mat the start/finish mark's smudge hid the nearest dash after the right-hand corner, the straight line beyond it was taken for another one, a scrap of the mark beyond the known line's end came out as a border and the car braked to 0 % and stood on the mark (run 2026-12-27, `white_conter_clock`, 21.6 s). Sizes and steering limits are in `VehicleConfig`, weights in `PlannerConfig`. If even the best path would leave the mat, the car stops.
+On the mats (black dashes, both white and pink) `src/planner.py` steers the whole car body (4.2 x 6.8 cm, turning about its rear axle 4.8 cm behind the camera), not just the camera. It remembers the dashes, border lines and mat edge around the car, tries several hundred short paths after the response delay (0.44 s by default), and takes the one that keeps the body away from the borders. Border points within 2.5 cm of the dashes it has seen are scraps of thick dashes, not a border, unless a border runs on from them across the lane (`planner.border_off_line_m`): on the narrow white mat such scraps "touched" the body and the car crawled at 50 % on straights (run 2026-12-23 17:48). Dashes that lie further on along the known line's own continuation (two of them, within 2 cm) still continue it after a gap of unseen dashes; before, 14 cm unseen made them "another line" for 2 s. Three dashes in a row straight on along the known line's own direction also continue it, even where the bend of its last few centimetres would carry the continuation away (just out of a corner), and the one-dash-at-a-time detector mode may take such a row past a gap too: on the white mat the start/finish mark's smudge hid the nearest dash after the right-hand corner, the straight line beyond it was taken for another one, a scrap of the mark beyond the known line's end came out as a border and the car braked to 0 % and stood on the mark (run 2026-12-27, `white_conter_clock`, 21.6 s). Sizes and steering limits are in `VehicleConfig`, weights in `PlannerConfig`. If even the best path would leave the mat, the car stops.
 
 ### Slip model: how far the car really turns
 
@@ -83,6 +83,18 @@ A stop at the end of the mat overrides everything. Above 20 cm/s the throttle ea
 
 Two lookahead options exist, off by default (`ControllerConfig.lookahead_brake`, `straight_boost`): with the far dashes (45 cm, `planner.look_ahead_m`) bending, a car rolling faster than 15-20 cm/s eases off before the steering asks; with the line straight and lined up near and far for 0.25 s, the top speed rises to 82 % (`0x96`, never above `--max-throttle`). In the measured-car simulator neither gained lap time on the mats' short straights, the first left the body 2-5 mm closer to the lines in some laps and the second ended one test lap 1 cm over a line, so they wait for a live test.
 
+### Lower video delay and the white-mat configs
+
+OpenCV's default RTSP decoder uses one thread per core and held back 9 frames (0.35 s) of the 25 FPS stream on a 10-core Mac. With one thread (`car.decoder_threads` 1, or `--decoder-threads 1`) a stopwatch held in front of the camera showed 0.18 s of delay instead of 0.54 s, so the planner can plan for 0.20 s (`planner.response_delay_s`) instead of 0.44 s. The two belong together: one thread planned with 0.44 s made simulated cars turn late. The defaults are still 0 threads and 0.44 s; the configs change both.
+
+| `--config` | For | On top of 1 thread and 0.20 s |
+| :--- | :--- | :--- |
+| `exp_cw.json` | 60 x 160 cm white mat, clockwise | 73 % out of corners (`controller.transition_speed`), 3 s dash memory |
+| `exp_exit73.json` | the same mat, counter-clockwise | 73 % out of corners |
+| `exp_delay.json`, `exp_fast.json` | earlier tests, not for racing | nothing; 73 % out of and into corners |
+
+**Dash memory (`planner.keep_dashes_s`, 0 = off).** On the way into the tight clockwise corner the farthest dash went undetected for a frame, the map dropped it, and its ink counted as a border across the lane, so the wheel eased off and the car swung wide (run B3-cw, 53.4 s). With 3 s the planner remembers such dashes, for that border check only. In 108 simulated clockwise cars, border crossings fell from 19 to 8. In the overhead videos the body stayed at least 3.2 cm inside the outer line out of that corner (run B6-cw), against 1.2-2.5 cm in the two runs without it (B3-cw, B5-cw). It is for this mat clockwise only: counter-clockwise a simulated car went 8.6-11 cm over the line with it, and it cost clearance on the pink mat.
+
 ## 4. Three-Point Turn Recovery
 
 ### When it starts, and its phases (`controller.recover_hold_s`)
@@ -123,18 +135,18 @@ If the car pulls to one side, change `car.steer_trim` in `src/config.py` (wheel 
 
 The mat tests' simulated car (`tests/synthetic.py`, `MeasuredCar`) turns that much less too. So the fast mat-test laps run wider through the tightest corners than they did with a car that turned exactly as steered. Their clearance floors (`REAL_MAT_CLEAR`, `TIGHT_CORNERS_CLEAR` in `tests/test_vision_dark.py`) sit a few mm below what that car measures, down to -4.7 cm for a lap at 1.4 times the real pace, backwards, and -1.2 cm counter-clockwise on the 60 x 160 cm mat (one three-point turn); live, that build ran the mat counter-clockwise with no three-point turn and no border touch (2026-12-28). Elsewhere the floor stays at 5 mm inside the lines.
 
-Floors as of 2026-12-28 (`tests/test_vision_dark.py`), with what the simulated car measures in brackets:
+Floors in `tests/test_vision_dark.py`, and what the simulated car measures with the default settings (2026-12-29):
 
 | Test | Lap | Floor | Measured |
 | :--- | :--- | ---: | ---: |
-| Lab mat (`REAL_MAT_CLEAR`) | 1.0x pace, backwards | 0 | +1.8 mm |
-| Lab mat (`REAL_MAT_CLEAR`) | 1.4x pace, forwards | -5 mm | -2.0 mm, one three-point turn |
+| Lab mat (`REAL_MAT_CLEAR`) | 1.0x pace, backwards | 0 | +0.9 mm |
+| Lab mat (`REAL_MAT_CLEAR`) | 1.4x pace, forwards | -5 mm | +2.7 mm |
 | Lab mat (`REAL_MAT_CLEAR`) | 1.4x pace, backwards | -4.7 cm | -4.4 cm, slides over the outer line in a U-turn |
 | Lab mat | other paces and directions | +5 mm | |
-| Tight corners (`TIGHT_CORNERS_CLEAR`) | `corners`, forwards | -5 mm | -1.1 mm, weak 4.8 lock |
+| Tight corners (`TIGHT_CORNERS_CLEAR`) | `corners`, forwards | -5 mm | +2.2 mm, weak 4.8 lock |
 | Tight corners (`TIGHT_CORNERS_CLEAR`) | `square`, backwards | 0 | +4.6 mm, weak 4.8 lock |
 | Tight corners (`TIGHT_CORNERS_CLEAR`) | `square`, forwards | 0 | +2.4 mm |
-| 60 x 160 cm white mat | clockwise | -7 mm | +20 mm |
-| 60 x 160 cm white mat | counter-clockwise | -1.2 cm | -8.6 mm, one three-point turn |
+| 60 x 160 cm white mat | clockwise | -7 mm | +3.6 mm |
+| 60 x 160 cm white mat | counter-clockwise | -1.2 cm | -6.4 mm, one three-point turn |
 
 History: with the far-border filter, the smoothed re-lock and the wheel hold (`controller.recover_hold_s`) in place, three floors were set to the measured values with a few mm to spare (commit `c2e38d1`, 2026-12-28): lab mat 1.4x forwards 0 -> -5 mm, lab mat 1.4x backwards -4 cm -> -4.7 cm, 60 x 160 cm mat counter-clockwise +5 mm -> -1.2 cm. Live, that build ran the 60 x 160 cm mat counter-clockwise with no three-point turn and no border touch.

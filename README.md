@@ -6,40 +6,34 @@ An end-to-end, real-time autonomous driving system that steers a mini FPV (First
 
 ## Demo
 
-[![Live autonomous run on the 60 x 160 cm white mat: overhead view, onboard FPV overlay and live telemetry (click for the video)](Demo/demo_preview.png)](Demo/demo_presentation_music.mp4)
+[![Final demo run on the 60 x 160 cm white mat: bird's-eye view, onboard FPV with the planner overlay, and live telemetry (click for the video)](Demo/demo_preview.png)](Demo/final_demo.mp4)
 
-*Click the image for the 64 s presentation video. The split screen shows the overhead camera and the car's onboard FPV view with the vision/planner overlay in sync, 8 decision-point callouts, live throttle and steering telemetry, and a Run Summary card at the end.*
+*Click the image for the 64 s presentation video (with music). The split screen shows the bird's-eye camera and the car's onboard FPV view with the planner overlay in sync, 10 decision points, live throttle and steering telemetry, and a Run Summary card at the end.*
 
-**Run Highlights**
+**Run Summary**
 
 | Metric | Result |
 | :--- | :--- |
 | Track & direction | `60 × 160 cm` white mat, clockwise |
-| Laps completed | `2.2 laps` in `60 s` (Lap 1 `~26 s`, Lap 2 `~29 s`) |
-| Three-point turns / Border crossings | `0` / `0` |
-| Time stopped (`0%` throttle) | `0.40 s` total (`0.00 s` on Lap 2) |
-| Full steering lock (`≥95%`) | `8.6%` of run |
-| Max throttle (`77.3%`) | `16.9%` of run (`~21%` of Lap 2) |
+| Laps completed | `~3.4 laps` in `60 s` (`~17.3 s` per lap on average) |
+| Border crossings / Three-point turns (reverses) | `0` / `0` |
+| Safety pauses (`0%` throttle) | `0.48 s` in total (`12` frames, `0.8%` of the run) |
+| Configuration | `exp_cw.json`: 1-thread video, `0.20 s` delay, `3 s` dash memory |
 
-**Command used** (the `--config` override is [`Demo/brake_grade.json`](Demo/brake_grade.json)):
+**Command used:**
 
 ```bash
-python src/main.py --mode live --max-throttle 0x95 --line-color black --duration 60 --record --config Demo/brake_grade.json
+python src/main.py --mode live --max-throttle 0x95 --line-color black --duration 60 --record --config exp_cw.json
 ```
 
-```json
-{"controller": {"lookahead_brake": true, "exit_grade_hi": 0.8}}
-```
-
-Both options stay off by default on `main` (`controller.lookahead_brake`, `controller.exit_grade_hi`): they suit this clockwise run, but in a live A/B the graded exit ran wide counter-clockwise (see [`docs/TUNING_NOTES.md`](docs/TUNING_NOTES.md#optional-graded-corner-exit-controllerexit_grade_hi)).
+Counter-clockwise on the same mat, use `exp_exit73.json` instead: see [White-Mat Race Configs](#white-mat-race-configs).
 
 **Files in [`Demo/`](Demo/):**
 
-- `demo_presentation_music.mp4`: the 64 s presentation video (1920 × 1080, with music)
-- `demo_preview.png`: the preview image above (the presentation video at 25 s)
+- `final_demo.mp4`: the 64 s presentation video (1920 × 1080, with music)
+- `demo_preview.png`: the preview image above (the presentation video at 20 s)
 - `Demo_commands.csv`: every command sent, one row per video frame (`time,frame,wheel,speed`)
-- `brake_grade.json`: the `--config` override used for this run
-- `sample_frames/`: 4 stills (start, lap 1 left hairpin, lap 2 S-curve, end summary)
+- `sample_frames/`: 4 stills (hairpin micro-stop, border-guard pause, lap 3 S-curve, end summary)
 
 ---
 
@@ -94,14 +88,18 @@ FPV Video Feed ──▶ Lane Center Detection ──▶ Control Loop (Wheel & S
 ├── assets/        # logo.png (web launcher header and favicon)
 ├── docs/          # SRS, simulation review, testing strategy, training & benchmarks, results
 │                  #   TUNING_NOTES.md (measurements and live runs behind the defaults)
-├── Demo/          # Final presentation video, preview image, commands.csv, --config file, sample stills
+├── Demo/          # Final presentation video, preview image, commands.csv, sample stills
 ├── src/           # Vision (asphalt + mat detectors), path planner, control loop, car protocol, overlay, recorder,
 │                  #   main.py (command line), launcher.py (web launcher) and stream.py (its Live View frames)
 ├── sim/           # FPV simulator and its tracks
-├── scripts/       # bench_test.py (interactive car bench test), probe_rtsp.py (read-only camera probe)
+├── scripts/       # bench_test.py (interactive car bench test), probe_rtsp.py (read-only camera probe),
+│                  #   measure_delay.py (command-to-motion delay of a recorded run)
 ├── starter/       # Read-only course starter reference (WiFi FPV car control & sample videos)
-├── tests/         # pytest suite: 254 tests (207 for the car, 47 in test_launcher.py); test images and two mats seen from above (lab_mat, white_mat_60x160) in tests/data/
+├── tests/         # pytest suite: 279 tests (223 for the car, 56 in test_launcher.py); test images and two mats seen from above (lab_mat, white_mat_60x160) in tests/data/
 ├── recordings/    # Created by --record (original video, overlay video, CSV log); not tracked by git
+├── exp_cw.json           # --config for the 60 x 160 cm white mat, clockwise (the final demo run)
+├── exp_exit73.json       # --config for the same mat, counter-clockwise
+├── exp_delay.json, exp_fast.json   # earlier test configs, not for racing
 ├── launch_mac.command    # one-click web launcher, macOS
 ├── launch_windows.bat    # one-click web launcher, Windows
 ├── launch_linux.sh       # one-click web launcher, Linux
@@ -150,11 +148,19 @@ A browser control panel on this computer for **Live Race**, **Simulator** and **
 ### What's Inside
 
 - **Three modes:**
-  - **Live Race:** defaults to *Race — 77%* (`0x95`), black line, 60 s and recording on. The other speed presets are *Safe / Slow — 68%* (`0x93`) and *Fast — 82%* (`0x96`), or type a custom byte from `0x84` to `0x9A`.
+  - **Live Race:** defaults to *Race — 77%* (`0x95`), black line, 60 s and recording on. The other speed presets are *Safe / Slow — 68%* (`0x93`) and *Fast — 82%* (`0x96`), or type a custom byte from `0x84` to `0x9A`. The **Config** list picks the `--config` file:
+
+    | Config | File |
+    | :--- | :--- |
+    | Default | none: the settings of `src/config.py` |
+    | White mat, clockwise | `exp_cw.json` |
+    | White mat, counter-clockwise | `exp_exit73.json` |
+
+    It goes back to **Default** when the page is reloaded or the mode is switched.
   - **Simulator:** track `primary` or `unseen`, or manual keyboard driving.
   - **Video Replay:** plays a starter clip or one of your recordings.
 - **Live View (default):** watch the car's camera with the vision/planner overlay right in the page, with live FPS and lane-detection stats. Switch to the **Console** tab any time for the logs; a red dot there flags warnings or errors.
-- **One-click safety:** click **EMERGENCY STOP** or press `Esc` on the page to stop the car at once and save the recordings. A live race asks for confirmation first, and invalid settings are flagged so the run cannot start.
+- **One-click safety:** click **EMERGENCY STOP** or press `Esc` on the page to stop the car at once and save the recordings. A live race asks for confirmation first, naming the throttle cap and the chosen config, and invalid settings are flagged so the run cannot start.
 - **Recordings panel:** the 30 most recent runs, tagged by mode and throttle, each with an **Open Folder** button.
 - **Optional popup window:** off by default, since Live View is built into the page. Switch on *Also open a video window* (in Video Replay *Also open the overlay window*) to get the classic OpenCV / simulator window too, with its own `Esc` / `Q` / `Space`. Manual keyboard driving switches it on and locks it, as it reads the keys there.
 
@@ -167,8 +173,8 @@ A browser control panel on this computer for **Live Race**, **Simulator** and **
 - **Offline assets:** system fonts, inline icons and the logo from `assets/logo.png` (served by the launcher itself, also as the favicon) only, so the page needs no internet.
 - **The panel in detail:**
   - **Start buttons:** each tab has its own, **Start Live Race** (or **Start Dry Run**), **Run Simulator** and **Play Video**. Video Replay offers the videos in `starter/video/` and `recordings/`, or a typed path.
-  - **Defaults:** the Simulator defaults to 60 s; Video Replay plays the whole video unless a duration is set. In Live Race, Dry run is off.
-  - **Checks:** a bad throttle byte, a duration not above 0 or over 3600 s, a missing video file or a bad run name is shown above the buttons, and the run cannot start. **Show CLI command** opens the exact `src/main.py` command that will run.
+  - **Defaults:** the Simulator defaults to 60 s; Video Replay plays the whole video unless a duration is set. In Live Race, Dry run is off and Config is Default.
+  - **Checks:** a bad throttle byte, a duration not above 0 or over 3600 s, a missing video file, a config other than the two offered or a bad run name is shown above the buttons, and the run cannot start. **Show CLI command** opens the exact `src/main.py` command that will run.
   - **Runs:** one at a time. The status pill shows Idle / Running (with the elapsed and planned time) / Stopping.
 - **Live View streaming:**
   - **How frames get to the page:** `main.py` gets a folder from the launcher (`AMAZING_RACE_STREAM_DIR`) and keeps its latest overlay frame there (`src/stream.py`: encoded off the control loop's thread). Run from a terminal, it writes nothing.
@@ -200,7 +206,7 @@ A browser control panel on this computer for **Live Race**, **Simulator** and **
 | Unseen track (generalization) | `python src/main.py --mode sim --track unseen --duration 60 --record` |
 | Manual keyboard driving (WASD / arrows) | `python src/main.py --mode sim --manual` |
 | Headless sim benchmark (no window, fast) | `python src/main.py --mode sim --track unseen --headless` |
-| Test suite (254 tests) | `pytest -v` |
+| Test suite (279 tests) | `pytest -v` |
 
 **Live RC Car & Video**
 
@@ -208,11 +214,28 @@ A browser control panel on this computer for **Live Race**, **Simulator** and **
 | :--- | :--- |
 | Web launcher (browser page, no typing) | `python src/launcher.py` |
 | Live physical RC car (car WiFi: RTSP video + UDP drive) | `python src/main.py --mode live --record` |
+| **Race on the 60 x 160 cm white mat, clockwise** | `python src/main.py --mode live --max-throttle 0x95 --line-color black --duration 60 --record --config exp_cw.json` |
+| **The same mat, counter-clockwise** | `python src/main.py --mode live --max-throttle 0x95 --line-color black --duration 60 --record --config exp_exit73.json` |
 | Dry run: video, vision, overlay and recording, no commands sent | `python src/main.py --mode live --dry-run --record` |
 | Gentle first laps (throttle byte capped; below `0x8C` the car may stall in corners) | `python src/main.py --mode live --max-throttle 0x8E --record` |
 | Labelled recording folder (e.g. by mat) | `python src/main.py --mode live --max-throttle 0x95 --record --tag pink-v2` |
 | Local webcam instead of the car feed | `python src/main.py --mode live --camera 0` |
 | Real FPV video overlay (Hardware Gate 2) | `python src/main.py --mode video --input starter/video/20260629103348.mp4 --record --show-overlay` |
+
+### White-Mat Race Configs
+
+The fast laps on the 60 x 160 cm white mat need one of these files, passed with `--config` or picked in the web launcher's **Config** list. **Without one, the car drives with the slower-reacting defaults.**
+
+| Setting | Default (no `--config`) | `exp_cw.json` (clockwise) | `exp_exit73.json` (counter-clockwise) |
+| :--- | :---: | :---: | :---: |
+| Video decoder threads (`car.decoder_threads`) | 0 (OpenCV's default) | 1 | 1 |
+| Response delay planned for (`planner.response_delay_s`) | 0.44 s | 0.20 s | 0.20 s |
+| Memory of dashes further on (`planner.keep_dashes_s`) | off | 3 s | off |
+| Throttle out of a corner (`controller.transition_speed`) | 68 % | 73 % | 73 % |
+
+- **Match the file to the direction.** The 3 s dash memory keeps the wheel steady into the tight corner clockwise. Counter-clockwise, a simulated car ran over the border with it.
+- **Decoder threads and response delay belong together.** One decoder thread shows the car its camera picture sooner, so the planner looks less far ahead in time. Do not change just one of them (e.g. with `--decoder-threads 1` alone).
+- The measurements are in [`docs/TUNING_NOTES.md`](docs/TUNING_NOTES.md#lower-video-delay-and-the-white-mat-configs).
 
 ### Safety & Kill Switch
 
@@ -223,8 +246,8 @@ A browser control panel on this computer for **Live Race**, **Simulator** and **
 ### How Live Driving Works (Overview)
 
 - **Track & surface detection** (`--line-color`): `white` follows white dashes on asphalt, `black` follows black dashes on a white or bright pink mat (`vision.dark.mat_colors`), and the default `auto` decides from the surface in front of the car during the first frames. The dark-mat detector copes with glare and lens shading, ignores painted signs, and drops pieces of the far outer border along the horizon (`dark.piece_max_rows`, `piece_rel_v`, `piece_reach_px`).
-- **Body-aware path planning** ([`src/planner.py`](src/planner.py)): steers the whole car body (4.2 x 6.8 cm, turning about its rear axle 4.8 cm behind the camera), not just the camera. It remembers the dashes, border lines and mat edge, tries several hundred short paths after the 0.44 s response delay and takes the one that keeps the body away from the borders; if even the best path would cross a line or leave the mat, the car stops. Without dashes in view it follows the remembered line along its smoothed bend, so dashes seen again after a gap re-lock to the map. Sizes are in `VehicleConfig`, weights in `PlannerConfig`.
-- **Speed control:** at most 78 % (`0x95`) on straights and 73 % (`0x94`) into corners on the mat, down to 68 % (`0x93`) braking for a corner and out of it until the line is known straight 22 cm ahead. Crawling at full lock, the throttle may push up to 82 % (`0x96`), less near the end of the mat. `--max-throttle` can only lower all of it. The graded corner exit (`controller.exit_grade_hi`) is an option, off by default: in a live A/B on the 60 x 160 cm mat it ran wide counter-clockwise.
+- **Body-aware path planning** ([`src/planner.py`](src/planner.py)): steers the whole car body (4.2 x 6.8 cm, turning about its rear axle 4.8 cm behind the camera), not just the camera. It remembers the dashes, border lines and mat edge, tries several hundred short paths after the response delay (0.44 s by default, 0.20 s with the [white-mat configs](#white-mat-race-configs)) and takes the one that keeps the body away from the borders; if even the best path would cross a line or leave the mat, the car stops. Without dashes in view it follows the remembered line along its smoothed bend, so dashes seen again after a gap re-lock to the map. Sizes are in `VehicleConfig`, weights in `PlannerConfig`.
+- **Speed control:** at most 78 % (`0x95`) on straights and 73 % (`0x94`) into corners on the mat, down to 68 % (`0x93`) braking for a corner and out of it (73 % with the white-mat configs) until the line is known straight 22 cm ahead. Crawling at full lock, the throttle may push up to 82 % (`0x96`), less near the end of the mat. `--max-throttle` can only lower all of it. The graded corner exit (`controller.exit_grade_hi`) is an option, off by default: in a live A/B on the 60 x 160 cm mat it ran wide counter-clockwise.
 - **Automatic three-point turns** (mat): a corner too tight for the car ends in a stop; the car stands 0.2 s with its wheels held (`controller.recover_hold_s`), swings them to the other lock, backs up about 5.5 cm, swings back and drives on. At most 3 per corner (`controller.recover_tries`). Switch them off with `{"controller": {"reverse_recovery": false}}` in `--config`.
 - **Steering limits & trim:** full left is `car.steering_min` (`0x30`, a 15-17 cm radius). If the car pulls to one side, change `car.steer_trim` (wheel %, negative = left); only the UDP packet is corrected, so straight ahead still shows as 50 %.
 
@@ -264,7 +287,15 @@ The measurements and live runs behind the defaults (run timestamps, thresholds, 
 
 Full autonomous laps on the physical mats, no interventions, all four wheels on the mat throughout.
 
-**Current build** (9d505b1, all at `--max-throttle 0x95`, both directions on both mats, no boundary crossings and no off-mat excursions). The numbers come from the recordings' `commands_*.csv`. The forward throttle ran from 50 % to 77.3 % (the `0x95` cap), and every three-point turn backed up at 66.7 % (`0x6E`). Directions are as seen from the overhead camera:
+**White-mat configs** (60 x 160 cm mat, 60 s runs at `--max-throttle 0x95`, 2026-12-28; no border crossings and no three-point turns):
+
+| Direction | Config | Lap time |
+|---|---|---|
+| Clockwise ([final demo](#demo)) | `exp_cw.json` | ~17.3 s on average, ~3.4 laps in 60 s |
+| Clockwise (run before it) | `exp_cw.json` | 15.7-16.2 s |
+| Counter-clockwise (two runs) | `exp_exit73.json` | ~15.5 s and ~16.8 s |
+
+**Default settings** (build 9d505b1, all at `--max-throttle 0x95`, both directions on both mats, no boundary crossings and no off-mat excursions). The numbers come from the recordings' `commands_*.csv`. The forward throttle ran from 50 % to 77.3 % (the `0x95` cap), and every three-point turn backed up at 66.7 % (`0x6E`). Directions are as seen from the overhead camera:
 
 | Mat | Direction | Recording | Lap time | Three-point turns | Notes |
 |---|---|---|---|---|---|

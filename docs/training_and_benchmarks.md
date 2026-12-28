@@ -87,4 +87,4 @@ Evaluated during TA sessions and the live classroom demo:
 | `RUN-02` | Sim | `track_unseen` | Vision + PID v1.1 | 7 (~8.6 s/lap) | 0 | ~1.3 ms | 3.0 cm | Generalization pass (0 code changes) |
 | `RUN-03` | Real (Offline Video) | Starter Lab Clip (`20260629103348.mp4`) | Vision + PID v1.0 | N/A | N/A | ~2.7 ms | N/A | 1505/1505 frames synced @ 25.02 FPS; no track mat in clip |
 | `RUN-04` | Real (Offline Video) | Classroom Track Mat (`data/track_mat.mp4`) | Vision + PID v1.1 | N/A | N/A | ~5.1 ms (6.5 ms p95) | 100% valid frames (3.2 px median error) | Hardware Gate 1 pass; 736/736 frames synced @ 133 FPS throughput; bottom-anchor prevents parallel-lane jumps |
-| `RUN-05` | Real (Live RC Car) | TA / Class Track | Vision + PID v1.1 | — | — | — | — | Pending live bench test & race demo |
+| `RUN-05` | Real (Live RC Car) | 60 x 160 cm white mat, clockwise | Mat detector + path planner, `exp_cw.json` | ~3.4 (~17.3 s/lap) | 0 | ~7.7 ms (8.5 ms p95) | Dashes found in 100% of frames | Final demo run, no three-point turns, 0.48 s of safety pauses ([video](../Demo/final_demo.mp4)) |
