@@ -260,11 +260,12 @@ def test_decoder_threads_is_live_only():
 
 
 @pytest.mark.parametrize("name, entry, leaving", [("exp_delay.json", 68.0, 68.0), ("exp_fast.json", 73.0, 73.0),
-                                                  ("exp_exit73.json", 68.0, 73.0)])
+                                                  ("exp_exit73.json", 68.0, 73.0), ("exp_cw.json", 68.0, 73.0)])
 def test_experiment_configs(name, entry, leaving):
     cfg = load_config(os.path.join(os.path.dirname(app.__file__), "..", name))
     assert cfg.car.decoder_threads == 1 and cfg.planner.response_delay_s < 0.44
     assert (cfg.controller.mat_entry_speed, cfg.controller.transition_speed) == (entry, leaving)
+    assert cfg.planner.keep_dashes_s == (3.0 if name == "exp_cw.json" else 0.0)
 
 
 def test_default_video_and_planned_delay_belong_together():

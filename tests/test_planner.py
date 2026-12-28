@@ -375,6 +375,30 @@ def test_the_known_line_shifted_as_a_whole_is_still_the_known_line():
     assert not shifted(np.array([0.0, 0.09])).seen                            # the next lane over: no
 
 
+def test_a_known_dash_missed_for_a_moment_is_no_border():
+    """Runs B3-cw (53.4 s) and B5-cw (11.8 s), 2026-12-28, into the top-left corner: the farthest dash went
+    unseen, the map dropped it and its ink came out as a border across the lane; every way round the corner
+    looked closed and the wheel eased off just when the car had to turn in."""
+    from src.config import Config
+    from src.planner import PathPlanner
+    dashes = np.array([[0.08, 0.0], [0.13, 0.01], [0.18, 0.03], [0.22, 0.07]])
+    ink = np.array([[0.215 + 0.004 * i, 0.06 + 0.005 * i] for i in range(4)])       # of the last dash
+    left = np.array([[0.02 * i, -0.065] for i in range(12)])                         # a real border
+    for keep_s, blocked in ((0.0, True), (3.0, False)):
+        cfg = Config()
+        cfg.planner.keep_dashes_s = keep_s
+        p = PathPlanner(cfg.planner, cfg.vehicle)
+        p.map.update(dashes, left, 0.0, 0.04)
+        p.map.update(dashes[:3], np.vstack([left, ink]), 0.0, 0.04)
+        assert p.map.seen and len(p.map.path) == 3                                   # the line itself: only what is seen
+        assert len(p.map.further) == (0 if blocked else 1)
+        at = p.map.to_car(p.map._to_map(ink))
+        _, free, _ = p._grids(p.map.line(), p.map.to_car(p.map.borders))
+        assert (p._look_up(free, at[:, 0], at[:, 1]).max() < 0.006) == blocked
+        side = p.map.to_car(p.map._to_map(left))
+        assert p._look_up(free, side[4:8, 0], side[4:8, 1]).max() < 0.006             # the real border stays one
+
+
 def test_a_dash_hidden_so_far_in_front_of_known_ones_keeps_the_line():
     """The start mark hid a dash until the car was close: the chain now begins with a new dash, but its
     others are the known ones (run 2026-12-28 19:28 refused it as another line and stood for 1.3 s)."""

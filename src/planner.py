@@ -47,6 +47,8 @@ class LocalMap:
         self.lag = 0.0                       # unseen, how much further the car may be than the map says (m)
         self.yaw_rate = 0.0
         self.path, self.borders, self.edges = NO_POINTS, NO_POINTS, NO_POINTS
+        self.further = NO_POINTS             # known dashes beyond the path's end, not seen in the last frames ...
+        self._further_t = np.zeros(0)        # ... and when they were last seen
         self._ages = {}                      # (time, distance driven) of every border / edge point
         self._driven = 0.0                   # distance driven so far (m)
         self.seen = False                    # dashes of the followed line in this frame
@@ -185,17 +187,33 @@ class LocalMap:
             near = gap.argmin(1)
             same = gap[np.arange(len(seen)), near] < c.match_m
             now[same] += c.map_keep * (self.path[near[same]] - now[same])
-            self.path = np.vstack([self.path[:j], now])
+            self._renew(j, now)
         elif (j := self._known_from(now, gap)) is not None:   # a dash hidden so far, in front of known ones
-            self.path = np.vstack([self.path[:j], now])
+            self._renew(j, now)
         elif gap[0, -1] < 2.5 * c.dash_gap_m or self._goes_on(now):   # first dash follows the last known one
             self.path = np.vstack([self.path, now])
         elif self.lost_s > c.relock_s:                        # really lost: start again
             self.path = now
+            self.further, self._further_t = NO_POINTS, np.zeros(0)
             self._poses.clear()
         else:                                                 # another line
             return False
         return True
+
+    def _renew(self, j: int, now: np.ndarray) -> None:
+        """The path from its ``j``-th dash on becomes ``now``; known dashes further on are kept apart."""
+        c = self.c
+        old = np.vstack([self.path[j:], self.further])
+        t = np.concatenate([np.full(len(self.path) - j, self._time), self._further_t])
+        self.path = np.vstack([self.path[:j], now])
+        way = now[-1] - self.path[-2] if len(self.path) > 1 else np.zeros(2)
+        new = np.hypot(old[:, None, 0] - now[None, :, 0], old[:, None, 1] - now[None, :, 1]).min(1) > c.match_m
+        keep = new & ((old - now[-1]) @ way > 0.0) & (t > self._time - c.keep_dashes_s)
+        self.further, self._further_t = old[keep], t[keep]
+
+    def known(self) -> np.ndarray:
+        """The path and the known dashes further on, in driving order (map frame)."""
+        return np.vstack([self.path, self.further]) if len(self.path) else self.path
 
     def _known_from(self, now: np.ndarray, gap: np.ndarray) -> Optional[int]:
         """The nearest dashes of the chain are new but at least two of the next ones are known, in order, and
@@ -387,7 +405,7 @@ class PathPlanner:
         size = (int(0.8 / c.cell_m), int(0.8 / c.cell_m))
         off = self._off(line, size)
         free = c.half_lane_m - off
-        known = self.map.to_car(self.map.path)
+        known = self.map.to_car(self.map.known() if self.map.seen else self.map.path)
         if len(borders) and len(known) > 1:
             # bits of thick dashes: on the dashes seen (not on the line's guessed continuation, which may cut
             # across a corner's border), unlike a border that crosses them

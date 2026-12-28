@@ -491,6 +491,11 @@ class PlannerConfig:
     border_off_line_m: float = 0.025     # border points closer than this to the line are bits of thick dashes (the
                                          # narrow white mat, run 2026-12-23 17:48: the body "touched" them and crawled),
                                          # unless a border runs on from them (one across the lane)
+    keep_dashes_s: float = 0.0           # while the line is in view, a known dash further on that the detector misses
+                                         # is still a dash, no border, this long (0 = off).  Else its ink closed the
+                                         # lane and the wheel eased off on the way into a corner (run B3-cw, 53.4 s).
+                                         # On for the 60 x 160 cm mat clockwise only (exp_cw.json): simulated
+                                         # cars came too near the borders of the pink mat with it
     response_delay_s: float = 0.44       # command -> visible motion, measured 0.44-0.48 s
     segments_m: tuple = (0.09, 0.11, 0.14)   # a candidate path is one arc per segment
     steps: int = 4                       # points checked per segment
