@@ -267,6 +267,6 @@ Earlier build (8b2df85, lens shading, stopped-car planning, white-mat reverse ti
 - [x] Matching FPV simulation + autonomous control loop (**Hardware Gate 1**)
 - [x] Real FPV video lane-center & control overlay (**Hardware Gate 2**)
 - [x] Training, benchmarking, and testing strategy (`docs/testing_strategy.md`)
-- [ ] Recorded race runs (Original video + Overlay video + CSV logs)
-- [ ] Live class demo and final results summary (`docs/results.md`)
+- [x] Recorded race runs (`--record` saves the original video, overlay video and CSV log of every run in the gitignored `recordings/`; the presentation video and the demo run's `Demo_commands.csv` are committed in [`Demo/`](Demo/))
+- [x] Live class demo and final results summary ([`docs/results.md`](docs/results.md); demo video and run highlights in [Demo](#demo))
 
