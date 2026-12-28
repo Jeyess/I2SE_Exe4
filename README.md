@@ -2,7 +2,44 @@
 
 An end-to-end, real-time autonomous driving system that steers a mini FPV (First-Person View) RC car around a racetrack—with **zero human intervention**.
 
-<!-- TODO: add docs/assets/demo_overlay.gif (yellow lane-center line and Wheel/Speed overlay) and show it here -->
+---
+
+## Demo
+
+[![Live autonomous run on the 60 x 160 cm white mat: overhead view, onboard FPV overlay and live telemetry (click for the video)](Demo/demo_preview.png)](Demo/demo_presentation_music.mp4)
+
+*Click the image for the 64 s presentation video. The split screen shows the overhead camera and the car's onboard FPV view with the vision/planner overlay in sync, 8 decision-point callouts, live throttle and steering telemetry, and a Run Summary card at the end.*
+
+**Run Highlights**
+
+| Metric | Result |
+| :--- | :--- |
+| Track & direction | `60 × 160 cm` white mat, clockwise |
+| Laps completed | `2.2 laps` in `60 s` (Lap 1 `~26 s`, Lap 2 `~29 s`) |
+| Three-point turns / Border crossings | `0` / `0` |
+| Time stopped (`0%` throttle) | `0.40 s` total (`0.00 s` on Lap 2) |
+| Full steering lock (`≥95%`) | `8.6%` of run |
+| Max throttle (`77.3%`) | `16.9%` of run (`~21%` of Lap 2) |
+
+**Command used** (the `--config` override is [`Demo/brake_grade.json`](Demo/brake_grade.json)):
+
+```bash
+python src/main.py --mode live --max-throttle 0x95 --line-color black --duration 60 --record --config Demo/brake_grade.json
+```
+
+```json
+{"controller": {"lookahead_brake": true, "exit_grade_hi": 0.8}}
+```
+
+Both options stay off by default on `main` (`controller.lookahead_brake`, `controller.exit_grade_hi`): they suit this clockwise run, but in a live A/B the graded exit ran wide counter-clockwise (see [`docs/TUNING_NOTES.md`](docs/TUNING_NOTES.md#optional-graded-corner-exit-controllerexit_grade_hi)).
+
+**Files in [`Demo/`](Demo/):**
+
+- `demo_presentation_music.mp4`: the 64 s presentation video (1920 × 1080, with music)
+- `demo_preview.png`: the preview image above (the presentation video at 25 s)
+- `Demo_commands.csv`: every command sent, one row per video frame (`time,frame,wheel,speed`)
+- `brake_grade.json`: the `--config` override used for this run
+- `sample_frames/`: 4 stills (start, lap 1 left hairpin, lap 2 S-curve, end summary)
 
 ---
 
@@ -57,6 +94,7 @@ FPV Video Feed ──▶ Lane Center Detection ──▶ Control Loop (Wheel & S
 ├── assets/        # logo.png (web launcher header and favicon)
 ├── docs/          # SRS, simulation review, testing strategy, training & benchmarks, results
 │                  #   TUNING_NOTES.md (measurements and live runs behind the defaults)
+├── Demo/          # Final presentation video, preview image, commands.csv, --config file, sample stills
 ├── src/           # Vision (asphalt + mat detectors), path planner, control loop, car protocol, overlay, recorder,
 │                  #   main.py (command line) and launcher.py (web launcher)
 ├── sim/           # FPV simulator and its tracks
