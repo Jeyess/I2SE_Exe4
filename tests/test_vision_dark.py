@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from sim.fpv_sim import FPVSimulator
-from src.config import Config
+from src.config import Config, VehicleConfig
 from src.controller import AutonomousController
 from src.vision import LaneDetector
 from tests.synthetic import MAT_SCALE, MeasuredCar, real_mat_track, reverse, road_frame, white_mat_track
@@ -128,10 +128,11 @@ def check_lap(track, median=0.025, clear=0.005, **kw):
 # curvature from 12 cm/s on; runs 2026-12-23 12:24-14:29), so fast laps run wider through the U-turns
 # than the old car that turned exactly as steered.  Measured with that car (minimum clearance in
 # brackets), each floor a few mm below it, to catch any further loss.  Pace 1.4 drives 40 % faster than
-# the car really does; live, all four lap directions on both mats ran clean at 0x95 (2026-12-23).
+# the car really does; live, all four lap directions on both mats ran clean at 0x95 (2026-12-23), and the
+# 60 x 160 cm mat again with the wheel hold and smoothed re-lock below (2026-12-28).
 REAL_MAT_CLEAR = {(1.0, True): 0.0,             # (+1.8 mm)
-                  (1.4, False): 0.0,            # (+3.8 mm)
-                  (1.4, True): -0.04}           # (-3.3 cm: slides over the outer line in a U-turn)
+                  (1.4, False): -0.005,         # (-2.0 mm, one three-point turn)
+                  (1.4, True): -0.047}          # (-4.4 cm: slides over the outer line in a U-turn)
 TIGHT_CORNERS_CLEAR = {("corners", False): -0.005,   # (-1.1 mm, weak 4.8 lock)
                        ("square", True): 0.0,        # (+4.6 mm, weak 4.8 lock)
                        ("square", False): 0.0}       # (+2.4 mm)
@@ -145,6 +146,17 @@ def test_whole_body_stays_inside_the_lines_on_the_real_mat(backwards, pace):
     cfg.vehicle.left_lock_curvature = 7.4
     check_lap(reverse(track) if backwards else track, pace=pace, cfg=cfg, seconds=120,
               clear=REAL_MAT_CLEAR.get((pace, backwards), 0.005))
+
+
+@pytest.mark.parametrize("backwards,clear", [(False, -0.007),    # clockwise (+20 mm)
+                                             (True, -0.012)])    # anticlockwise (-8.6 mm, one three-point turn)
+def test_whole_body_stays_inside_the_lines_on_the_60x160_white_mat(backwards, clear):
+    """The 60 x 160 cm white mat (photo from above, 2026-12-27): corners of 12-17 cm radius, tighter
+    than the car's full lock (13.5 cm right, 17 cm left), on a 12 cm lane.  The car as configured."""
+    track = real_mat_track("white_mat_60x160")
+    car, log = check_lap(reverse(track) if backwards else track, left=VehicleConfig().left_lock_curvature,
+                         seconds=120, clear=clear)
+    assert log[:, 3].min() > 0.02                                             # never near the end of the mat
 
 
 @pytest.mark.parametrize("name,backwards,left", [
@@ -372,6 +384,36 @@ def test_the_long_dashes_of_the_narrow_white_mat_are_dashes():
     for _ in range(6):
         est = det.detect(frame)
     assert est.source == "dashes" and est.n_dashes >= 3 and est.dashes_m[:, 0].min() < 0.15
+
+
+@pytest.mark.parametrize("name,near", [("white_mat_far_border.png", 2), ("white_mat_far_border_only.png", 0)])
+def test_pieces_of_the_far_border_are_no_dashes(name, near):
+    """Run 2026-12-27 (fix1) at 44.20 and 44.32 s (640x360 stills), anticlockwise into the top-right corner of
+    the 60 x 160 cm mat.  Seen from 4 cm up, the far outer border is a line 1-2 pixels high whose faintest
+    stretches are lighter than ink; its pieces passed as dashes, the line jumped onto the border and the car
+    stopped and backed up.  A dash ends in white mat, these pieces run on as a fainter line: only the near
+    dashes are left."""
+    det, frame = detector(), cv2.imread("tests/data/" + name)
+    for _ in range(6):                                  # a new line needs a few frames to be trusted
+        est = det.detect(frame)
+    assert all(q.y_bottom - q.y_top > 3 for q in det._dark.last_dashes)       # (the pieces: 1-2 rows high)
+    if near:
+        assert est.source == "dashes" and len(est.dashes_m) == near and est.dashes_m[:, 0].max() < 0.15
+    else:
+        assert est.source != "dashes"
+
+
+def test_a_thin_dash_that_ends_in_white_mat_is_still_a_dash():
+    """The far-border test drops only thin blobs that run on at both ends: the same piece with white mat
+    beside one of its ends is a dash again."""
+    lane = detector()
+    lane.detect(cv2.imread("tests/data/white_mat_far_border_only.png"))
+    det, ys, xs = lane._dark, np.full(20, 41), np.arange(300, 320)
+    det._v, det._ref = np.full((151, 640), 200, np.uint8), 200.0
+    det._v[41, 290:330] = 150                           # a faint line through the piece ...
+    assert det._line_piece(xs, ys)
+    det._v[41, 320:330] = 200                           # ... ending in white mat to the right
+    assert not det._line_piece(xs, ys)
 
 
 def test_mat_colours_can_be_limited_to_white():

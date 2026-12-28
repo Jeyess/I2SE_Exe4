@@ -204,6 +204,11 @@ class LaneDetector:
         full frame).  The asphalt detector has none."""
         return False
 
+    def _line_piece(self, xs: np.ndarray, ys: np.ndarray) -> bool:
+        """Whether a blob (pixels xs, ys of the ROI) is a piece of a longer line rather than a
+        dash.  The asphalt detector has no such test."""
+        return False
+
     def _find_dashes(self, white: np.ndarray, road: np.ndarray) -> List[_Dash]:
         c = self.cfg
         n, labels, stats, _ = cv2.connectedComponentsWithStats(white.astype(np.uint8), connectivity=8)
@@ -229,6 +234,8 @@ class LaneDetector:
                                                 and not self._short_enough(xs, ys + self.y0)):
                 continue
             if thick > c.dash_max_thickness_m + slack or length / max(thick, pix) < c.dash_min_aspect:
+                continue
+            if self._line_piece(xs, ys):
                 continue
             # ring test: the blob must be surrounded by asphalt (not an edge line / curb)
             pad = max(2, int(round(0.5 * min(rw, rh))) + 2)

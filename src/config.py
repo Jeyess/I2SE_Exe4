@@ -68,6 +68,9 @@ class DarkLineConfig:
     dash_min_area_m2: float = 1.8e-4      # dashes ~3.5e-4 .. 7e-4, in the U-turns only ~2e-4
     dash_min_width_m: float = 0.0065      # mean width: dashes 0.007-0.013, border scraps 0.005-0.007
     dash_slack_px: float = 2.0            # length tolerance in image rows (far dashes are blurred)
+    piece_max_rows: int = 3               # a blob this few rows high whose ends both run on, within
+    piece_reach_px: int = 8               # this many pixels, no lighter than this share of the mat, is a
+    piece_rel_v: float = 0.88             # piece of the far border line (pieces: <= 0.84; dashes: >= 0.9)
     chain_min_dashes: int = 2
     fit_max_reach_m: float = 0.45
     max_near_offset_m: float = 0.45
@@ -353,6 +356,12 @@ class ControllerConfig:
     exit_bend: float = 0.3               # sharpest bend within planner.exit_ahead_m, share of full lock
     exit_angle: float = 0.25             # rad between car and line
     exit_rise: float = 45.0              # %/s from transition_speed up, once all that holds
+    exit_grade_hi: float = 0.0           # off (<= exit_bend).  Above exit_bend: a bend between exit_bend and this
+                                         # lets the cap rise only part of the way, from transition_speed (bend here)
+                                         # to the top speed (bend at exit_bend).  0.8 in the randomized simulator
+                                         # (120 runs): 120/120 laps, -1.9 +- 1.5 % on the 60 x 160 cm mat, -3.1 %
+                                         # elsewhere; the measured car's lab mat at 0.75 backwards went from 6 mm
+                                         # inside to 9 mm over, with a three-point turn.  For a live A/B test.
     min_rolling_speed: float = 36.5      # 0x8C: with the wheels at full lock the car stalls below this
     slow_steer_start: float = 0.5        # steering demand (0..1) where slowing starts ...
     slow_steer_full: float = 0.95        # ... and where corner_speed is reached
@@ -405,6 +414,11 @@ class ControllerConfig:
     recover_reset_m: float = 0.15        # tries count again from 0 after this much normal driving
     recover_pause_s: float = 0.2         # standing still before and after backing up; the wheels jump to the
                                          # other lock at its start (0.3 s with a 0.22 s ramp left the servo ~0.08 s)
+    recover_hold_s: float = 0.2          # ... before which the wheels stay where they are: the stop takes effect only
+                                         # after the response delay, and the car rolls on; swung to the other lock at
+                                         # once, it steered the nose out of the corner over the outer line (simulated
+                                         # 60 x 160 cm mat, anticlockwise: stopped 4 mm inside, 11 mm over by the time
+                                         # it backed up)
     reverse_speed: float = 66.7          # backwards, same scale as forward: 66.7 % -> 0x6E (floor check 2026-12-22)
     reverse_mps: float = 0.023           # real backing speed at full lock on the pink mat (0x6E: 2.3 cm in 1 s)
     white_reverse_mps: float = 0.045     # ... on the white mat 3.4-5.8 cm/s (camera pan, run 2026-12-23 11:50), the
