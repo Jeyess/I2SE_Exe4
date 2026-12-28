@@ -356,6 +356,12 @@ class ControllerConfig:
     exit_bend: float = 0.3               # sharpest bend within planner.exit_ahead_m, share of full lock
     exit_angle: float = 0.25             # rad between car and line
     exit_rise: float = 45.0              # %/s from transition_speed up, once all that holds
+    exit_grade_hi: float = 0.0           # off (<= exit_bend).  Above exit_bend: a bend between exit_bend and this
+                                         # lets the cap rise only part of the way, from transition_speed (bend here)
+                                         # to the top speed (bend at exit_bend).  0.8 in the randomized simulator
+                                         # (120 runs): 120/120 laps, -1.9 +- 1.5 % on the 60 x 160 cm mat, -3.1 %
+                                         # elsewhere; the measured car's lab mat at 0.75 backwards went from 6 mm
+                                         # inside to 9 mm over, with a three-point turn.  For a live A/B test.
     min_rolling_speed: float = 36.5      # 0x8C: with the wheels at full lock the car stalls below this
     slow_steer_start: float = 0.5        # steering demand (0..1) where slowing starts ...
     slow_steer_full: float = 0.95        # ... and where corner_speed is reached

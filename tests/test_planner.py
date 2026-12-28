@@ -293,6 +293,24 @@ def test_short_chute_keeps_the_transition_speed():
         assert planned(ctl, 3, v=0.1, **dict(clear, **other))[-1] == pytest.approx(c.transition_speed)
 
 
+@pytest.mark.parametrize("grade", [0.0, 0.8])
+def test_graded_exit_lets_a_gentle_bend_ahead_raise_the_cap_part_way(grade):
+    """Off by default (exit_grade_hi 0): any bend ahead sharper than exit_bend holds transition_speed.
+    With exit_grade_hi, a bend between the two lets the cap rise part of the way; a short view, a car
+    not lined up or a bend beyond exit_grade_hi still hold it."""
+    ctl = AutonomousController()
+    c = ctl.cfg
+    c.exit_grade_hi = grade
+    clear = dict(steer=0.0, demand=0.0, far_demand=0.0, ahead_m=0.45, angle=0.0)
+    half = 0.5 * (c.exit_bend + 0.8)                                            # half way to 0.8
+    middle = c.transition_speed + 0.5 * (c.max_speed - c.transition_speed)
+    out = planned(ctl, 25, v=0.1, **dict(clear, far_demand=half))[-1]
+    assert out == pytest.approx(middle if grade else c.transition_speed)
+    assert planned(ctl, 25, v=0.1, **clear)[-1] == pytest.approx(c.max_speed)  # straight: all the way up
+    for other in (dict(far_demand=0.9), dict(ahead_m=0.2), dict(angle=0.35)):
+        assert planned(ctl, 3, v=0.1, **dict(clear, **other))[-1] == pytest.approx(c.transition_speed)
+
+
 def test_a_car_that_runs_away_is_slowed_down():
     ctl = AutonomousController()
     line = estimate(row(0.05, 0.4, 0.0))

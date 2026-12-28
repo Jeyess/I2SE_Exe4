@@ -240,10 +240,17 @@ class AutonomousController:
         speed = top - (top - entry) * need
         # short chute: no top speed before a straight, lined-up piece of line is in view; then
         # back up smoothly
-        if plan.far_demand > c.exit_bend or plan.ahead_m < c.exit_clear_m or abs(plan.angle) > c.exit_angle:
+        # (exit_grade_hi > exit_bend: a bend between the two lets the cap rise part of the way only)
+        graded = c.exit_grade_hi > c.exit_bend
+        if (plan.far_demand > (c.exit_grade_hi if graded else c.exit_bend) or plan.ahead_m < c.exit_clear_m
+                or abs(plan.angle) > c.exit_angle):
             self.exit_cap = c.transition_speed
         else:
-            self.exit_cap = min(self.exit_cap + c.exit_rise * dt, 100.0)
+            roof = 100.0
+            if graded:
+                ease = clamp((c.exit_grade_hi - plan.far_demand) / (c.exit_grade_hi - c.exit_bend), 0.0, 1.0)
+                roof = c.transition_speed + max(top - c.transition_speed, 0.0) * ease
+            self.exit_cap = min(self.exit_cap + c.exit_rise * dt, roof)
         speed = min(speed, self.exit_cap)
         # border: single frames do not count while the car is slow
         v, push_to = p.map.v, c.scrub_speed
