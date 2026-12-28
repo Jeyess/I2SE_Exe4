@@ -608,10 +608,11 @@ class CarConfig:
     heartbeat_hz: float = 20.0
     stop_repeats: int = 10
     command_timeout_s: float = 0.4       # no new command for this long -> heartbeat sends stop
-    decoder_threads: int = 1             # RTSP video decoder; 0 = OpenCV's default (one per core), whose frame
+    decoder_threads: int = 0             # RTSP video decoder; 0 = OpenCV's default (one per core), whose frame
                                          # threading held back 9 frames (0.35 s) of a 25 FPS H.264 stream on a
                                          # 10-core Mac.  CLI: --decoder-threads.  planner.response_delay_s
-                                         # (0.44 s) was measured with 0: change the two together
+                                         # (0.44 s) was measured with 0: change the two together, as exp_*.json do
+                                         # (1 thread, 0.20 s): mixed, simulated cars turned late
     stream_fps: float = 25.0             # measured RTSP rate (the stream itself wrongly reports 30)
     fallback_fps: float = 25.0           # webcam only: used when it does not report FPS
 

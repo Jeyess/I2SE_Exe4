@@ -376,8 +376,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="live mode: highest throttle byte ever sent, e.g. 0x8E (gentle); it only lowers the speed, "
                          "the normal top speed is ControllerConfig.max_speed")
     ap.add_argument("--decoder-threads", type=thread_count, default=None, metavar="N",
-                    help="live mode: threads of the RTSP video decoder; 1 (default) = lowest delay, "
-                         "0 = OpenCV's own default")
+                    help="live mode: threads of the RTSP video decoder; 0 (default) = OpenCV's own, "
+                         "1 = lowest delay, together with a shorter planner.response_delay_s (see exp_*.json)")
     ap.add_argument("--tag", default=None, metavar="LABEL",
                     help="--record: added to the folder name, e.g. --tag pink-v2 -> "
                          "recordings/2026-12-23_12-39_live_pink-v2_0x96")

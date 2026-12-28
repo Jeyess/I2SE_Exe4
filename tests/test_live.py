@@ -16,7 +16,7 @@ import pytest
 
 import src.controller as controller
 import src.main as app
-from src.config import CarConfig, load_config
+from src.config import CarConfig, Config, load_config
 from src.controller import CarProtocol, RealCarInterface, SimCarInterface
 
 NEUTRAL = (0x80, 0x80)
@@ -216,11 +216,11 @@ def opened(monkeypatch, **kwargs):
     return calls
 
 
-def test_rtsp_opens_with_one_decoder_thread_or_the_old_default(monkeypatch):
+def test_rtsp_opens_with_the_old_default_or_one_decoder_thread(monkeypatch):
     url = CarConfig().rtsp_url
     one = [(url, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])]
-    assert opened(monkeypatch) == one
-    assert opened(monkeypatch, cfg=CarConfig(decoder_threads=0)) == [(url,)]
+    assert opened(monkeypatch) == [(url,)]
+    assert opened(monkeypatch, cfg=CarConfig(decoder_threads=1)) == one
     assert opened(monkeypatch, video_source=0) == [(0,)]                 # webcam: untouched
 
 
@@ -238,7 +238,7 @@ def test_decoder_really_runs_with_one_thread(tmp_path, road):
         cap.release()
 
 
-@pytest.mark.parametrize("flags, threads", [([], 1), (["--decoder-threads", "0"], 0), (["--decoder-threads", "2"], 2)])
+@pytest.mark.parametrize("flags, threads", [([], 0), (["--decoder-threads", "0"], 0), (["--decoder-threads", "1"], 1)])
 def test_decoder_threads_flag(monkeypatch, flags, threads):
     seen = []
 
@@ -265,3 +265,10 @@ def test_experiment_configs(name, entry, leaving):
     cfg = load_config(os.path.join(os.path.dirname(app.__file__), "..", name))
     assert cfg.car.decoder_threads == 1 and cfg.planner.response_delay_s < 0.44
     assert (cfg.controller.mat_entry_speed, cfg.controller.transition_speed) == (entry, leaving)
+
+
+def test_default_video_and_planned_delay_belong_together():
+    """0.44 s was measured with OpenCV's default decoder; with one thread the car answers after 0.20 s and the
+    pink runs driven with that mix went badly (pink-ccw2 and pink-cw2, 2026-12-28)."""
+    cfg = Config()
+    assert (cfg.car.decoder_threads, cfg.planner.response_delay_s) == (0, 0.44)
