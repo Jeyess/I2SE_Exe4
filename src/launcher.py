@@ -46,6 +46,7 @@ DEFAULT_PORT = 8765
 MODES = ("live", "sim", "video")
 TRACKS = ("primary", "unseen")                    # sim.tracks.TRACK_LAYOUTS (checked by the tests)
 LINE_COLORS = ("auto", "black", "white")          # main.py --line-color
+CONFIGS = ("exp_cw.json", "exp_exit73.json")      # main.py --config: the only files the page may pass (live mode)
 VIDEO_EXTENSIONS = (".mp4", ".mov", ".avi", ".mkv")
 TAG_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 MAX_DURATION_S = 3600.0
@@ -90,7 +91,7 @@ def parse_duration(text) -> Optional[str]:
 def build_args(opts: Dict, root: Path = ROOT) -> List[str]:
     """``src/main.py`` arguments for the page's options; ValueError with a readable message if invalid.
 
-    Options: mode (live | sim | video), track, video, max_throttle, line_color, duration, tag,
+    Options: mode (live | sim | video), track, video, max_throttle, config, line_color, duration, tag,
     record, dry_run, headless, manual, show_overlay.  Options that do not apply to the mode are
     ignored, so the command always parses (main.py rejects --max-throttle outside live mode).
     """
@@ -123,6 +124,11 @@ def build_args(opts: Dict, root: Path = ROOT) -> List[str]:
         throttle = opts.get("max_throttle")
         if throttle not in (None, ""):
             args += ["--max-throttle", f"0x{parse_throttle(throttle):02X}"]
+        config = opts.get("config") or ""
+        if config and config not in CONFIGS:
+            raise ValueError(f"unknown config {config!r} (choose {' or '.join(CONFIGS)})")
+        if config:                                           # none: the defaults of src/config.py
+            args += ["--config", config]
         if opts.get("dry_run"):
             args.append("--dry-run")
     line = opts.get("line_color") or "auto"
@@ -781,6 +787,14 @@ PAGE = r"""<!DOCTYPE html>
       </select>
       <input type="text" id="throttlecustom" class="control" placeholder="Throttle byte from 0x84 to 0x9A, e.g. 0x94" hidden>
     </div>
+    <div class="field" data-for="live">
+      <label for="config">Config</label>
+      <select id="config" class="control">
+        <option value="">Default</option>
+        <option value="exp_cw.json">White mat, clockwise (exp_cw.json)</option>
+        <option value="exp_exit73.json">White mat, counter-clockwise (exp_exit73.json)</option>
+      </select>
+    </div>
     <div class="row">
       <div class="field">
         <label for="line">Line color</label>
@@ -859,7 +873,7 @@ const TOKEN = __TOKEN__;
 const $ = id => document.getElementById(id);
 const FOLDER = '<svg class="i" viewBox="0 0 24 24"><path d="M3 7.5A2 2 0 0 1 5 5.5h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
 const DEFAULTS = {          // the camera is shown on the page: a separate window is opt-in
-  live:  {line:"black", duration:"60", record:true,  throttle:"0x95", dryrun:false, window:false},
+  live:  {line:"black", duration:"60", record:true,  throttle:"0x95", config:"", dryrun:false, window:false},
   sim:   {line:"auto",  duration:"60", record:false, manual:false, window:false},
   video: {line:"auto",  duration:"",   record:false, overlay:false},
 };
@@ -897,7 +911,7 @@ function options() {
   const t = $("throttle").value;
   return {mode, track: $("track").value, video: $("video").value,
           max_throttle: t === "custom" ? $("throttlecustom").value : t,
-          line_color: $("line").value, duration: $("duration").value, tag: $("tag").value,
+          config: $("config").value, line_color: $("line").value, duration: $("duration").value, tag: $("tag").value,
           record: $("record").checked, dry_run: $("dryrun").checked, headless: !$("window").checked,
           manual: $("manual").checked, show_overlay: $("overlay").checked};
 }
@@ -916,6 +930,7 @@ function setMode(m) {
   const d = DEFAULTS[m];
   $("line").value = d.line; $("duration").value = d.duration; $("record").checked = d.record;
   if ("throttle" in d) { $("throttle").value = d.throttle; $("throttlecustom").hidden = true; }
+  if ("config" in d) $("config").value = d.config;
   if ("dryrun" in d) $("dryrun").checked = d.dryrun;
   windowBefore = null;                            // each mode starts from its own defaults
   if ("window" in d) $("window").checked = d.window;
@@ -1052,7 +1067,8 @@ async function poll() {
 async function start() {
   const o = options();
   if (o.mode === "live" && !o.dry_run &&
-      !confirm("Start a LIVE race? The real car will drive (max throttle " + (o.max_throttle || "default") + ").")) return;
+      !confirm("Start a LIVE race? The real car will drive (max throttle " + (o.max_throttle || "default") + ").\n\nConfig: " +
+               $("config").selectedOptions[0].textContent)) return;
   try {
     await api("/api/start", o);
     state = "running"; startedAt = Date.now() / 1000; exitCode = null; streaming = false;

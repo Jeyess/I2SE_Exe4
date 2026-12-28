@@ -5,6 +5,7 @@ No test starts src/main.py: the runs here use a small stand-in script, so nothin
 
 import json
 import os
+import re
 import sys
 import textwrap
 import threading
@@ -17,6 +18,7 @@ import pytest
 
 from sim.tracks import TRACK_LAYOUTS
 from src import launcher as L
+from src.config import load_config
 from src.main import build_parser
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,6 +47,34 @@ def test_live_options_dry_run_tag_and_no_window():
     a = parsed(args)
     assert a.max_throttle == 0x95 and a.dry_run and a.headless and a.tag == "pink-v2" and a.record
     assert "--line-color" not in args                       # auto is main.py's own default
+
+
+@pytest.mark.parametrize("config,keep_dashes_s", [("exp_cw.json", 3.0), ("exp_exit73.json", 0.0)])
+def test_live_config_is_passed_on_and_is_the_right_one_for_its_direction(config, keep_dashes_s):
+    a = parsed(L.build_args({"mode": "live", "max_throttle": "0x95", "line_color": "black", "config": config}))
+    assert (a.config, a.max_throttle, a.line_color) == (config, 0x95, "black")
+    cfg = load_config(ROOT / a.config)
+    assert cfg.planner.keep_dashes_s == keep_dashes_s                 # the clockwise fix: clockwise only
+    assert (cfg.car.decoder_threads, cfg.planner.response_delay_s) == (1, 0.20)
+
+
+@pytest.mark.parametrize("opts", [
+    {"mode": "live"}, {"mode": "live", "config": ""},                 # Default
+    {"mode": "sim", "config": "exp_cw.json"},                         # live only
+    {"mode": "video", "video": VIDEO, "config": "exp_cw.json"},
+])
+def test_no_config_by_default_or_outside_live_mode(opts):
+    assert "--config" not in L.build_args(opts)
+
+
+def test_the_page_offers_exactly_the_allowed_configs_and_names_the_choice_before_a_race():
+    select = L.PAGE.split('<select id="config"')[1].split("</select>")[0]
+    assert re.findall(r'<option value="([^"]*)">', select) == ["", *L.CONFIGS]        # Default first
+    assert "White mat, clockwise (exp_cw.json)" in select
+    assert "White mat, counter-clockwise (exp_exit73.json)" in select
+    ask = L.PAGE.split("Start a LIVE race?")[1].split("return;")[0]
+    assert '$("config").selectedOptions[0].textContent' in ask
+    assert r'\n\nConfig: ' in ask and r'\\n' not in ask                 # line breaks, not a visible "\\n"
 
 
 def test_simulator_command_with_track_manual_and_duration():
@@ -113,6 +143,8 @@ def test_bad_duration_is_refused(duration):
     ({"mode": "sim", "line_color": "pink"}, "line color"),
     ({"mode": "video"}, "video"),
     ({"mode": "video", "video": "no/such/file.mp4"}, "not found"),
+    ({"mode": "live", "config": "exp_fast.json"}, "config"),          # exists, but not offered
+    ({"mode": "live", "config": "../exp_cw.json"}, "config"),
     ({"mode": "sim", "tag": "bad tag!"}, "tag"),
     ({"mode": "sim", "tag": "x" * 41}, "tag"),
 ])
