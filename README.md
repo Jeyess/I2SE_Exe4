@@ -60,7 +60,7 @@ Because the race track layout can change, the system relies on real-time compute
   - Frame-rate-matched CSV log (`time, frame, wheel, speed`)
 
 ### Out of Scope
-- Reverse driving as a way of racing: the car only backs up briefly, on its own, in a three-point turn on the mat (see "Three-point turns" below).
+- Reverse driving as a way of racing: the car only backs up briefly, on its own, in a three-point turn on the mat (see "Automatic three-point turns" [below](#how-live-driving-works-overview)).
 - Manual override or human-assisted steering during races.
 - Hardware modifications to the mini RC car.
 
@@ -77,7 +77,7 @@ FPV Video Feed ──▶ Lane Center Detection ──▶ Control Loop (Wheel & S
 
 1. **Capture:** Reads frames from either the FPV simulator or the physical RC car camera.
 2. **See:** Isolates the road surface and computes the center line ahead of the car.
-3. **Decide:** Converts the offset between the car's heading and the center line into `Wheel` and `Speed` percentages.
+3. **Decide:** Converts the offset between the car's heading and the center line into `Wheel` and `Speed` percentages; on the mats, a path planner steers the whole car body along the line.
 4. **Act & Record:** Sends commands to the car (or simulator) and saves the original video, overlay video, and CSV log.
 
 ---
@@ -88,13 +88,13 @@ FPV Video Feed ──▶ Lane Center Detection ──▶ Control Loop (Wheel & S
 ├── assets/        # logo.png (web launcher header and favicon)
 ├── docs/          # SRS, simulation review, testing strategy, training & benchmarks, results
 │                  #   TUNING_NOTES.md (measurements and live runs behind the defaults)
-├── Demo/          # Final presentation video, preview image, commands.csv, sample stills
+├── Demo/          # Final presentation video, preview image, Demo_commands.csv, sample stills
 ├── src/           # Vision (asphalt + mat detectors), path planner, control loop, car protocol, overlay, recorder,
 │                  #   main.py (command line), launcher.py (web launcher) and stream.py (its Live View frames)
 ├── sim/           # FPV simulator and its tracks
 ├── scripts/       # bench_test.py (interactive car bench test), probe_rtsp.py (read-only camera probe),
 │                  #   measure_delay.py (command-to-motion delay of a recorded run)
-├── starter/       # Read-only course starter reference (WiFi FPV car control & sample videos)
+├── starter/       # Read-only course starter reference (WiFi FPV car control & sample video)
 ├── tests/         # pytest suite: 279 tests (223 for the car, 56 in test_launcher.py); test images and two mats seen from above (lab_mat, white_mat_60x160) in tests/data/
 ├── recordings/    # Created by --record (original video, overlay video, CSV log); not tracked by git
 ├── exp_cw.json           # --config for the 60 x 160 cm white mat, clockwise (the final demo run)
@@ -103,9 +103,9 @@ FPV Video Feed ──▶ Lane Center Detection ──▶ Control Loop (Wheel & S
 ├── launch_mac.command    # one-click web launcher, macOS
 ├── launch_windows.bat    # one-click web launcher, Windows
 ├── launch_linux.sh       # one-click web launcher, Linux
+├── pytest.ini            # test settings
 ├── requirements.txt
 └── README.md
-
 ```
 
 ---
@@ -148,7 +148,7 @@ A browser control panel on this computer for **Live Race**, **Simulator** and **
 ### What's Inside
 
 - **Three modes:**
-  - **Live Race:** defaults to *Race — 77%* (`0x95`), black line, 60 s and recording on. The other speed presets are *Safe / Slow — 68%* (`0x93`) and *Fast — 82%* (`0x96`), or type a custom byte from `0x84` to `0x9A`. The **Config** list picks the `--config` file:
+  - **Live Race:** defaults to *Race — 77%* (`0x95`), black line, 60 s and recording on. The other speed presets are *Safe / Slow — 68%* (`0x93`) and *Fast — 82%* (`0x96`), or type a custom byte from `0x84` to `0x9A`. (Straights stay at 78 % at most, so a cap above `0x95` only allows a stronger push at full lock.) The **Config** list picks the `--config` file:
 
     | Config | File |
     | :--- | :--- |
@@ -158,7 +158,7 @@ A browser control panel on this computer for **Live Race**, **Simulator** and **
 
     It goes back to **Default** when the page is reloaded or the mode is switched.
   - **Simulator:** track `primary` or `unseen`, or manual keyboard driving.
-  - **Video Replay:** plays a starter clip or one of your recordings.
+  - **Video Replay:** plays the starter clip, the camera video of an earlier run, or any video file by its path.
 - **Live View (default):** watch the car's camera with the vision/planner overlay right in the page, with live FPS and lane-detection stats. Switch to the **Console** tab any time for the logs; a red dot there flags warnings or errors.
 - **One-click safety:** click **EMERGENCY STOP** or press `Esc` on the page to stop the car at once and save the recordings. A live race asks for confirmation first, naming the throttle cap and the chosen config, and invalid settings are flagged so the run cannot start.
 - **Recordings panel:** the 30 most recent runs, tagged by mode and throttle, each with an **Open Folder** button.
@@ -172,7 +172,7 @@ A browser control panel on this computer for **Live Race**, **Simulator** and **
 - **Address and security:** the page opens at `http://127.0.0.1:8765`, or at the next free port of the 19 after it, or any free port. It only listens on this computer, and every API request (the Live View pictures included) needs the page's own per-session token.
 - **Offline assets:** system fonts, inline icons and the logo from `assets/logo.png` (served by the launcher itself, also as the favicon) only, so the page needs no internet.
 - **The panel in detail:**
-  - **Start buttons:** each tab has its own, **Start Live Race** (or **Start Dry Run**), **Run Simulator** and **Play Video**. Video Replay offers the videos in `starter/video/` and `recordings/`, or a typed path.
+  - **Start buttons:** each tab has its own, **Start Live Race** (or **Start Dry Run**), **Run Simulator** and **Play Video**. Video Replay offers the videos in `starter/video/` and each recording's `original.mp4`, or a typed path.
   - **Defaults:** the Simulator defaults to 60 s; Video Replay plays the whole video unless a duration is set. In Live Race, Dry run is off and Config is Default.
   - **Checks:** a bad throttle byte, a duration not above 0 or over 3600 s, a missing video file, a config other than the two offered or a bad run name is shown above the buttons, and the run cannot start. **Show CLI command** opens the exact `src/main.py` command that will run.
   - **Runs:** one at a time. The status pill shows Idle / Running (with the elapsed and planned time) / Stopping.
@@ -220,7 +220,9 @@ A browser control panel on this computer for **Live Race**, **Simulator** and **
 | Gentle first laps (throttle byte capped; below `0x8C` the car may stall in corners) | `python src/main.py --mode live --max-throttle 0x8E --record` |
 | Labelled recording folder (e.g. by mat) | `python src/main.py --mode live --max-throttle 0x95 --record --tag pink-v2` |
 | Local webcam instead of the car feed | `python src/main.py --mode live --camera 0` |
-| Real FPV video overlay (Hardware Gate 2) | `python src/main.py --mode video --input starter/video/20260629103348.mp4 --record --show-overlay` |
+| Real FPV video overlay (Hardware Gate 1) | `python src/main.py --mode video --input starter/video/20260629103348.mp4 --record --show-overlay` |
+
+`python src/main.py --help` lists every option.
 
 ### White-Mat Race Configs
 
@@ -230,8 +232,10 @@ The fast laps on the 60 x 160 cm white mat need one of these files, passed with 
 | :--- | :---: | :---: | :---: |
 | Video decoder threads (`car.decoder_threads`) | 0 (OpenCV's default) | 1 | 1 |
 | Response delay planned for (`planner.response_delay_s`) | 0.44 s | 0.20 s | 0.20 s |
-| Memory of dashes further on (`planner.keep_dashes_s`) | off | 3 s | off |
+| Memory of dashes further on (`planner.keep_dashes_s`) | 0 (off) | 3 s | 0 (off) |
 | Throttle out of a corner (`controller.transition_speed`) | 68 % | 73 % | 73 % |
+
+Both files also set `controller.mat_entry_speed` to 68 %, which is the default. Everything else stays at the defaults.
 
 - **Match the file to the direction.** The 3 s dash memory keeps the wheel steady into the tight corner clockwise. Counter-clockwise, a simulated car ran over the border with it.
 - **Decoder threads and response delay belong together.** One decoder thread shows the car its camera picture sooner, so the planner looks less far ahead in time. Do not change just one of them (e.g. with `--decoder-threads 1` alone).
@@ -241,7 +245,7 @@ The fast laps on the 60 x 160 cm white mat need one of these files, passed with 
 
 - **`ESC`, `q` or `SPACE`** in the video / simulator window: sets `Speed = 0`, `Wheel = 50`, disconnects and flushes the recordings. Without a window (`--headless`, or the web launcher's default), Ctrl+C in the terminal, or **EMERGENCY STOP** / `Esc` on the launcher's page, does the same.
 - **Command watchdog (live):** the car is stopped if the main loop sends no new command for 0.4 s (`car.command_timeout_s`).
-- **Video watchdog (live):** the run ends if the video stream delivers no frame for 5 s.
+- **Video watchdog (live):** the car is stopped after 0.5 s without a video frame, and the run ends if none comes for about 5 s more.
 
 ### How Live Driving Works (Overview)
 
@@ -277,7 +281,7 @@ All thresholds, PID gains, speeds, camera geometry and the car's IP/ports are in
 {"vehicle": {"buffer_m": 0.025}, "car": {"ip": "192.168.1.1"}}
 ```
 
-`python scripts/bench_test.py` runs the wheels-off-the-ground bench test, step by step; `--section N` runs one section only (e.g. 5: more left lock, servo only; 6: reverse; 7: throttle at full lock on the mat).
+`python scripts/bench_test.py` runs the interactive bench test, step by step (wheels off the ground, except the steps it asks for on the mat); `--section N` runs one section only (e.g. 5: more left lock, servo only; 6: reverse; 7: throttle at full lock on the mat).
 
 The measurements and live runs behind the defaults (run timestamps, thresholds, grip, clearance floors and the live A/B results) are in [`docs/TUNING_NOTES.md`](docs/TUNING_NOTES.md).
 
@@ -306,9 +310,9 @@ Full autonomous laps on the physical mats, no interventions, all four wheels on 
 
 Lap splits are estimated from when the onboard view and the steering trace repeat (to about 1 s).
 
-Every lap beats the goal of one full lap in under 1 minute.
+Every lap in the two tables above beats the goal of one full lap in under 1 minute.
 
-Earlier build (8b2df85, lens shading, stopped-car planning, white-mat reverse timing):
+**Earlier build** (8b2df85, lens shading, stopped-car planning, white-mat reverse timing):
 
 | Mat | `--max-throttle` | Lap time | Notes |
 |---|---|---|---|
@@ -322,9 +326,9 @@ Earlier build (8b2df85, lens shading, stopped-car planning, white-mat reverse ti
 - [x] Repository setup, problem definition, and scope (`README.md`)
 - [x] Software Requirements Specification (`docs/SRS.md`)
 - [x] Technical review of FPV simulations (`docs/simulation_review.md`)
-- [x] Matching FPV simulation + autonomous control loop (**Hardware Gate 1**)
-- [x] Real FPV video lane-center & control overlay (**Hardware Gate 2**)
+- [x] Matching FPV simulation + autonomous control loop (**Hardware Gate 2**)
+- [x] Real FPV video lane-center & control overlay (**Hardware Gate 1**)
 - [x] Training, benchmarking, and testing strategy (`docs/testing_strategy.md`)
-- [x] Recorded race runs (`--record` saves the original video, overlay video and CSV log of every run in the gitignored `recordings/`; the presentation video and the demo run's `Demo_commands.csv` are committed in [`Demo/`](Demo/))
+- [x] Recorded race runs (`--record` saves the original video, overlay video and CSV log of every run in the gitignored `recordings/`; the presentation video and the final demo run's `Demo_commands.csv` are committed in [`Demo/`](Demo/))
 - [x] Live class demo and final results summary ([`docs/results.md`](docs/results.md); demo video and run highlights in [Demo](#demo))
 

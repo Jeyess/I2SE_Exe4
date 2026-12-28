@@ -1,6 +1,6 @@
 # Final Results & Conclusion
 
-The car drives itself around the course's mats from the FPV camera alone, and beats the goal of one full lap in under a minute on every lap recorded. The final demo run did ~3.4 laps in 60 s (~17.3 s per lap) with no three-point turn and no border crossing. Details of every tuning step are in [`TUNING_NOTES.md`](TUNING_NOTES.md); how to run everything is in the [README](../README.md).
+The car drives itself around the course's mats from the FPV camera alone, and beats the goal of one full lap in under a minute on every lap of the final builds. The final demo run did ~3.4 laps in 60 s (~17.3 s per lap) with no three-point turn and no border crossing. Details of every tuning step are in [`TUNING_NOTES.md`](TUNING_NOTES.md); how to run everything is in the [README](../README.md).
 
 ## 1. Framework Overview
 
