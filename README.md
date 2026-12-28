@@ -120,8 +120,8 @@ You need Python 3.9 or newer.
 
 ```bash
 # 1. Get the code: clone it, or download the ZIP from GitHub and unzip it
-git clone https://github.com/<your-username>/<repo-name>.git
-cd <repo-name>
+git clone https://github.com/Jeyess/I2SE_Exe4.git
+cd I2SE_Exe4
 
 # 2. Install dependencies into .venv (the one-click launchers use it automatically)
 python3 -m venv .venv               # On Windows: py -m venv .venv
@@ -138,7 +138,7 @@ Or, after step 2, start the [Web Launcher](#web-launcher-no-terminal-needed) and
 
 ## Web Launcher (no terminal needed)
 
-A local page that builds and runs the same `src/main.py` commands. It adds no dependencies of its own, but it reads the car's settings from `src/config.py`, which needs numpy. So do step 2 of the Quick Start first: without it the launcher stops with `No module named 'numpy'`.
+A browser control panel on this computer for **Live Race**, **Simulator** and **Video Replay**: click instead of typing commands. It works offline on the car's Wi-Fi and only needs step 2 of the [Quick Start](#quick-start-3-steps) (`pip install -r requirements.txt`) done first.
 
 | System | Start it |
 | :--- | :--- |
@@ -147,17 +147,44 @@ A local page that builds and runs the same `src/main.py` commands. It adds no de
 | Linux | `./launch_linux.sh`, or `sh launch_linux.sh` if the file lost its executable bit (e.g. from a ZIP) |
 | Any | `python src/launcher.py` (`--port 9000` = first port to try, `--no-browser`) |
 
-Each script uses `.venv`'s Python if it exists. Otherwise the macOS and Linux scripts use `python3`, then `python`; the Windows script uses `python`, then `python3`. The page opens at `http://127.0.0.1:8765`, or at the next free port of the 19 after it, or any free port. It only listens on this computer, and every API request (the Live View pictures included) needs the page's own token. It uses system fonts, inline icons and the logo from `assets/logo.png` (served by the launcher itself, also as the favicon) only, so it works on the car's Wi-Fi without internet.
+### What's Inside
 
-- **Modes:** Live Race, Simulator (track `primary` / `unseen`, manual keyboard driving) and Video Replay (pick a video from `starter/video/` or `recordings/`, or type a path). Each tab has its own start button: **Start Live Race** (or **Start Dry Run**), **Run Simulator**, **Play Video**.
-- **Live defaults:** Speed *Race — 77% (Recommended, `0x95`)*; the other presets are *Safe / Slow — 68% (`0x93`)*, *Fast — 82% (`0x96`)*, or a custom byte from `0x84` to `0x9A`. Black line color, 60 s, recording on, Dry run off. The Simulator also defaults to 60 s; Video Replay plays the whole video unless a duration is set.
-- **Checks:** invalid values (a bad throttle byte, a duration not above 0 or over 3600 s, a missing video file, a bad run name) are shown above the buttons, and the run cannot start. **Show CLI command** opens the exact `src/main.py` command that will run. A live race that is not a dry run asks for confirmation first.
-- **Runs:** one at a time. The status pill shows Idle / Running (with the elapsed and planned time) / Stopping.
-- **Live View** (the default of the right-hand card): the run's camera with the vision/planner overlay, streamed into the page as MJPEG (`/api/stream`, at most 15 FPS, 640 px wide; `/api/frame` is the latest frame once, and `/api/status` carries the run's numbers), with a badge for the run (Live / Dry run / Simulator / Replay) and its frame rate and lane-detection share. `main.py` gets a folder from the launcher (`AMAZING_RACE_STREAM_DIR`) and keeps its latest frame there (`src/stream.py`: encoded off the control loop's thread); run from a terminal it writes nothing. Streamed to the page, the simulator and Video Replay run at real-time pace. While idle the card shows three quick-start steps for the chosen tab, and after a run its last frame, dimmed (until the launcher is closed). **Console** (next to Live View) shows `main.py`'s output, with **Clear**; a red dot there marks an error or warning in the output, or a failed run.
-- **Video window:** off by default (*Also open a video window*; in Video Replay *Also open the overlay window*), since the page shows the camera; on, the usual OpenCV / simulator window opens too, with its own `Esc` / `Q` / `Space`. Manual keyboard driving always opens it and locks the switch, as it reads the keys there.
-- **EMERGENCY STOP** (or `Esc` on the page) interrupts the run like Ctrl+C, so `main.py` stops the car and saves its recordings. If the run is still going after 3 s, it is terminated. On Windows the run gets `CTRL_BREAK_EVENT` and is started through a one-line bootstrap that turns it into Ctrl+C. Closing the launcher (Ctrl+C in its window) stops a running race first.
-- **Tests:** `tests/test_launcher.py` checks the commands it builds against `src/main.py`'s own argument parser, the input checks, the HTTP API and the Live View stream. It uses a stand-in script, never `main.py` or the car; `tests/test_stream.py` checks `src/stream.py` and a short video replay with it.
-- **Recordings panel:** lists the 30 most recent runs, tagged Live / Dry run / Sim / Video and with the throttle byte where the folder name says so; **Open Folder** shows one in Finder / Explorer / the file manager.
+- **Three modes:**
+  - **Live Race:** defaults to *Race — 77%* (`0x95`), black line, 60 s and recording on. The other speed presets are *Safe / Slow — 68%* (`0x93`) and *Fast — 82%* (`0x96`), or type a custom byte from `0x84` to `0x9A`.
+  - **Simulator:** track `primary` or `unseen`, or manual keyboard driving.
+  - **Video Replay:** plays a starter clip or one of your recordings.
+- **Live View (default):** watch the car's camera with the vision/planner overlay right in the page, with live FPS and lane-detection stats. Switch to the **Console** tab any time for the logs; a red dot there flags warnings or errors.
+- **One-click safety:** click **EMERGENCY STOP** or press `Esc` on the page to stop the car at once and save the recordings. A live race asks for confirmation first, and invalid settings are flagged so the run cannot start.
+- **Recordings panel:** the 30 most recent runs, tagged by mode and throttle, each with an **Open Folder** button.
+- **Optional popup window:** off by default, since Live View is built into the page. Switch on *Also open a video window* (in Video Replay *Also open the overlay window*) to get the classic OpenCV / simulator window too, with its own `Esc` / `Q` / `Space`. Manual keyboard driving switches it on and locks it, as it reads the keys there.
+
+<details>
+<summary><b>Technical details (streaming, ports, security & tests)</b></summary>
+
+- **Dependencies:** the launcher adds none of its own, but it reads the car's settings from `src/config.py`, which needs numpy. Without step 2 of the Quick Start it stops with `No module named 'numpy'`.
+- **Python used by the launch scripts:** `.venv`'s Python if it exists. Otherwise the macOS and Linux scripts use `python3`, then `python`; the Windows script uses `python`, then `python3`.
+- **Address and security:** the page opens at `http://127.0.0.1:8765`, or at the next free port of the 19 after it, or any free port. It only listens on this computer, and every API request (the Live View pictures included) needs the page's own per-session token.
+- **Offline assets:** system fonts, inline icons and the logo from `assets/logo.png` (served by the launcher itself, also as the favicon) only, so the page needs no internet.
+- **The panel in detail:**
+  - **Start buttons:** each tab has its own, **Start Live Race** (or **Start Dry Run**), **Run Simulator** and **Play Video**. Video Replay offers the videos in `starter/video/` and `recordings/`, or a typed path.
+  - **Defaults:** the Simulator defaults to 60 s; Video Replay plays the whole video unless a duration is set. In Live Race, Dry run is off.
+  - **Checks:** a bad throttle byte, a duration not above 0 or over 3600 s, a missing video file or a bad run name is shown above the buttons, and the run cannot start. **Show CLI command** opens the exact `src/main.py` command that will run.
+  - **Runs:** one at a time. The status pill shows Idle / Running (with the elapsed and planned time) / Stopping.
+- **Live View streaming:**
+  - **How frames get to the page:** `main.py` gets a folder from the launcher (`AMAZING_RACE_STREAM_DIR`) and keeps its latest overlay frame there (`src/stream.py`: encoded off the control loop's thread). Run from a terminal, it writes nothing.
+  - **Endpoints:** the page shows the frames as MJPEG from `/api/stream` (at most 15 FPS, 640 px wide). `/api/frame` is the latest frame once, and `/api/status` carries the run's numbers.
+  - **Badge:** Live / Dry run / Simulator / Replay, with the frame rate and lane-detection share.
+  - **Pacing:** streamed to the page, the simulator and Video Replay run at real-time pace.
+  - **Idle and after a run:** while idle the card shows three quick-start steps for the chosen tab. After a run it shows the last frame, dimmed, until the launcher is closed.
+  - **Console tab:** `main.py`'s output, with **Clear**. The red dot marks an error or warning in the output, or a failed run.
+- **Stopping and shutdown:**
+  - **EMERGENCY STOP and `Esc`:** both interrupt the run like Ctrl+C, so `main.py` stops the car and saves its recordings. If the run is still going after 3 s, it is terminated.
+  - **Windows:** the run gets `CTRL_BREAK_EVENT` and is started through a one-line bootstrap that turns it into Ctrl+C.
+  - **Closing the launcher** (Ctrl+C in its window) stops a running race first.
+- **Tests:** `tests/test_launcher.py` checks the commands the launcher builds against `src/main.py`'s own argument parser, the input checks, the HTTP API and the Live View stream. It uses a stand-in script, never `main.py` or the car. `tests/test_stream.py` checks `src/stream.py` and a short video replay with it.
+- **Recordings panel:** the tags are Live / Dry run / Sim / Video, plus the throttle byte where the folder name gives it. **Open Folder** shows the run in Finder / Explorer / the file manager.
+
+</details>
 
 ---
 
